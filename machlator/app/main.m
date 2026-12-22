@@ -83,10 +83,32 @@ static BOOL copy_file(NSString *from, NSString *to) {
     return ok;
 }
 
-// Whether to is a copy of from made after it (a new version of this app brings another engine)
+// Whether to holds what from does. A new version of this app can bring another engine of the same size, and the dates say nothing about files out of a disk image
 static BOOL same_file(NSString *from, NSString *to) {
     struct stat a, b;
-    return !stat(from.UTF8String, &a) && !stat(to.UTF8String, &b) && a.st_size == b.st_size && b.st_mtime >= a.st_mtime;
+    if (stat(from.UTF8String, &a) || stat(to.UTF8String, &b) || a.st_size != b.st_size) return NO;
+    FILE *f = fopen(from.UTF8String, "rb"), *g = fopen(to.UTF8String, "rb");
+    static char one[1 << 17], two[1 << 17];
+    BOOL same = f && g;
+    for (size_t n; same && (n = fread(one, 1, sizeof one, f)) > 0;) same = fread(two, 1, n, g) == n && !memcmp(one, two, n);
+    if (f) { same = same && !ferror(f); fclose(f); }
+    if (g) fclose(g);
+    return same;
+}
+
+// Where the engine finds the shader translator, for a start without its launcher: Machlator starts the engine of a packed game itself and reads the variables from Contents/Resources/dm/env.txt.
+// The player's own lines in it stay
+static BOOL write_env(NSString *game, NSString *library) {
+    NSString *path = join(game, @"Contents/Resources/dm/env.txt"), *part = [path stringByAppendingString:@".part"];
+    static const char key[] = "DM_NVN_RUNTIME_LIBRARY=";
+    FILE *out = fopen(part.UTF8String, "w"), *in = fopen(path.UTF8String, "r");
+    static char line[8192];
+    BOOL ok = out && fprintf(out, "%s%s\n", key, library.UTF8String) > 0;
+    while (ok && in && fgets(line, sizeof line, in)) if (strncmp(line, key, sizeof key - 1)) ok = fputs(line, out) >= 0;
+    if (in) fclose(in);
+    if (out) ok = !fclose(out) && ok;
+    if (!ok || rename(part.UTF8String, path.UTF8String)) { unlink(part.UTF8String); return NO; }
+    return YES;
 }
 
 // Puts the engine the game is to run with in its place; nil, or why that did not work
@@ -95,6 +117,7 @@ static NSString *set_engine(NxGame *g, BOOL shared) {
     if (g.onDevice) {
         if (!engine_chain()) return tr(@"this app has no engine inside", @"в этом приложении нет движка");
         if (!same_file(engine_path(), host) && !copy_file(engine_path(), host)) return tr(@"the engine could not be copied into it", @"не удалось скопировать в неё движок");
+        if (!write_env(g.path, join(NSBundle.mainBundle.bundlePath, @"Contents/Frameworks/libnxtranslate.dylib"))) return tr(@"its folder cannot be written to", @"в её папку не удаётся записать");
         // Where its launcher finds the shader translator (machlator/translate/launcher.c): this app may have moved since the last start
         NSString *me = [join(NSBundle.mainBundle.bundlePath, @"Contents") stringByAppendingString:@"\n"];
         return [me writeToFile:join(g.path, @"Contents/Resources/nxnative.txt") atomically:YES encoding:NSUTF8StringEncoding error:NULL] ? nil : tr(@"its folder cannot be written to", @"в её папку не удаётся записать");
