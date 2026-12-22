@@ -12,7 +12,7 @@
 // An engine loads only the shader library of its own translation chain, so a game of another chain is left as it is.
 //
 // Add: the player's own NSP, NSZ, XCI and XCZ files are unpacked here, with their own prod.keys (machlator/unpack, a library in this process). The packages and the keys are only read,
-// where they lie. The result goes into the folder "NxNative Games" beside this app's own folder: Machlator deletes an app's own folder with the app.
+// where they lie: the player picks them with the system's panel, and what is not picked is looked for in the usual places. The result goes into the folder "NxNative Games" beside this app's own folder: Machlator deletes an app's own folder with the app.
 // An unpacked game cannot be started yet: its code and shaders are not translated on the device so far.
 #import <Cocoa/Cocoa.h>
 #include <dirent.h>
@@ -167,7 +167,28 @@ static NSDictionary<NSString *, NSString *> *unpacked_info(NSString *dir) {
     return d;
 }
 
-// The packages and key files in a folder. seen: the files already taken, since the phone's storage answers to "switch" and "Switch" alike
+static BOOL is_package(NSString *p) {
+    NSString *low = p.lowercaseString;
+    return [low hasSuffix:@".nsp"] || [low hasSuffix:@".nsz"] || [low hasSuffix:@".xci"] || [low hasSuffix:@".xcz"];
+}
+
+// seen: the files already taken, since the phone's storage answers to "switch" and "Switch" alike
+static void add_package(NSString *p, NSMutableArray<NSString *> *packages, NSMutableSet<NSString *> *seen) {
+    struct stat st;
+    if (stat(p.UTF8String, &st) || !S_ISREG(st.st_mode)) return;
+    NSString *same = [NSString stringWithFormat:@"%lld:%lld", (long long)st.st_dev, (long long)st.st_ino];
+    if ([seen containsObject:same]) return;
+    [seen addObject:same];
+    [packages addObject:p];
+}
+
+// A path as the player knows it: without the phone's own prefix
+static NSString *short_path(NSString *p) {
+    NSString *phone = @"/storage/emulated/0/";
+    return [p hasPrefix:phone] ? [p substringFromIndex:phone.length] : p;
+}
+
+// The packages and key files in a folder
 static void find_packages(NSString *dir, int depth, NSMutableArray<NSString *> *packages, NSMutableDictionary<NSString *, NSString *> *keys, NSMutableSet<NSString *> *seen) {
     for (NSString *n in entries(dir)) {
         NSString *p = join(dir, n), *low = n.lowercaseString;
@@ -178,13 +199,9 @@ static void find_packages(NSString *dir, int depth, NSMutableArray<NSString *> *
             continue;
         }
         const BOOL key = [low isEqualToString:@"prod.keys"] || [low isEqualToString:@"title.keys"];
-        const BOOL package = [low hasSuffix:@".nsp"] || [low hasSuffix:@".nsz"] || [low hasSuffix:@".xci"] || [low hasSuffix:@".xcz"];
-        if (!S_ISREG(st.st_mode) || (!key && !package) || [p rangeOfString:@"\n"].location != NSNotFound) continue;
+        if (!S_ISREG(st.st_mode) || (!key && !is_package(p)) || [p rangeOfString:@"\n"].location != NSNotFound) continue;
         if (key) { if (!keys[low]) keys[low] = p; continue; }
-        NSString *same = [NSString stringWithFormat:@"%lld:%lld", (long long)st.st_dev, (long long)st.st_ino];
-        if ([seen containsObject:same]) continue;
-        [seen addObject:same];
-        [packages addObject:p];
+        add_package(p, packages, seen);
     }
 }
 
@@ -391,38 +408,170 @@ static NSString *failure_text(int code, NSString *text) {
     self.window.contentView = v;
 }
 
-- (NSArray *)backButtons { return @[@[tr(@"Back", @"Назад"), @"reload:"], @[tr(@"Search again", @"Искать ещё раз"), @"add:"]]; }
+- (NSArray *)backButtons { return @[@[tr(@"Back", @"Назад"), @"reload:"], @[tr(@"Choose files", @"Выбор файлов"), @"add:"]]; }
+
+// The player's own choice, kept between runs: one file of keys, one folder of packages, single packages
+- (NSString *)chosen:(NSString *)key { NSString *s = [NSUserDefaults.standardUserDefaults stringForKey:key]; return s.length ? s : nil; }
+- (void)choose:(NSString *)value for:(NSString *)key {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (value.length) [d setObject:value forKey:key]; else [d removeObjectForKey:key];
+    [d synchronize];
+}
+
+// Fills packages, prodKeys and titleKeys. What the player chose goes first; the known places are searched only for what was not chosen
+- (void)collect {
+    NSString *dir = games_dir(), *home = parent_of(NSBundle.mainBundle.bundlePath), *phone = @"/storage/emulated/0";
+    NSString *keyFile = [self chosen:@"KeysFile"], *folder = [self chosen:@"GamesFolder"], *files = [self chosen:@"GameFiles"];
+    NSMutableArray *packages = [NSMutableArray array], *others = [NSMutableArray array];
+    NSMutableDictionary *keys = [NSMutableDictionary dictionary];
+    NSMutableSet *seen = [NSMutableSet set], *otherSeen = [NSMutableSet set];
+    if (keyFile && is_file(keyFile)) {
+        keys[@"prod.keys"] = keyFile;
+        NSString *title = join(parent_of(keyFile), @"title.keys");
+        if (is_file(title)) keys[@"title.keys"] = title;
+    }
+    if (folder) find_packages(folder, 4, packages, keys, seen);
+    for (NSString *p in files ? [files componentsSeparatedByString:@"\n"] : @[]) add_package(p, packages, seen);
+    const BOOL own = folder || files;
+    NSMutableArray *into = own ? others : packages;
+    NSMutableSet *intoSeen = own ? otherSeen : seen;
+    if (!own || !keys[@"prod.keys"]) {
+        find_packages(dir, 1, into, keys, intoSeen);
+        find_packages(home, 1, into, keys, intoSeen);
+        find_packages(phone, 0, into, keys, intoSeen);
+        for (NSString *n in @[@"Download", @"NxNative", @"switch"]) find_packages(join(phone, n), 2, into, keys, intoSeen);
+        find_packages(join(NSHomeDirectory(), @"Downloads"), 2, into, keys, intoSeen);
+    }
+    if (keyFile && !is_file(keyFile)) [keys removeObjectForKey:@"prod.keys"];   // not another file in silence: the page says that the chosen one is gone
+    self.packages = packages;
+    self.prodKeys = keys[@"prod.keys"];
+    self.titleKeys = keys[@"title.keys"];
+    NSLog(@"NxNative: add: %lu packages%@, prod.keys %@%@, title.keys %@", (unsigned long)packages.count, own ? @" (chosen by the player)" : @"",
+          self.prodKeys ?: @"not found", keyFile ? @" (chosen by the player)" : @"", self.titleKeys ?: @"not found");
+    for (NSString *p in packages) NSLog(@"NxNative:   %@", p);
+}
 
 - (void)add:(id)sender {
     (void)sender;
     if (self.busy || self.starting) return;
-    NSString *dir = games_dir(), *home = parent_of(NSBundle.mainBundle.bundlePath), *phone = @"/storage/emulated/0";
+    [self setup:nil];
+}
+
+// The page of the choice: a line and its button each for the keys, the folder and single files, then what is ready. note: what the last choice came to, or nil
+- (void)setup:(NSString *)note {
+    NSString *dir = games_dir();
     mkdir(dir.UTF8String, 0755);
-    NSMutableArray *packages = [NSMutableArray array];
-    NSMutableDictionary *keys = [NSMutableDictionary dictionary];
-    NSMutableSet *seen = [NSMutableSet set];
-    find_packages(dir, 1, packages, keys, seen);
-    find_packages(home, 1, packages, keys, seen);
-    find_packages(phone, 0, packages, keys, seen);
-    for (NSString *n in @[@"Download", @"NxNative", @"switch"]) find_packages(join(phone, n), 2, packages, keys, seen);
-    find_packages(join(NSHomeDirectory(), @"Downloads"), 2, packages, keys, seen);
-    self.packages = packages;
-    self.prodKeys = keys[@"prod.keys"];
-    self.titleKeys = keys[@"title.keys"];
-    NSLog(@"NxNative: add: %lu packages, prod.keys %@, title.keys %@", (unsigned long)packages.count, self.prodKeys ?: @"not found", self.titleKeys ?: @"not found");
-    for (NSString *p in packages) NSLog(@"NxNative:   %@", p);
     if (!is_dir(dir)) {
-        [self page:@[[NSString stringWithFormat:tr(@"The folder %@ cannot be made.", @"Не удаётся создать папку %@."), dir]] unpack:nil bar:NO buttons:self.backButtons];
+        [self page:@[[NSString stringWithFormat:tr(@"The folder %@ cannot be made.", @"Не удаётся создать папку %@."), dir]] unpack:nil bar:NO buttons:@[@[tr(@"Back", @"Назад"), @"reload:"]]];
         return;
     }
-    if (!packages.count || !self.prodKeys) {
-        NSString *put = [NSString stringWithFormat:tr(@"Put them into Download or into %@.", @"Положите их в Download или в %@."), dir];
-        [self page:@[packages.count ? [NSString stringWithFormat:tr(@"Game files found: %lu", @"Файлов игр найдено: %lu"), (unsigned long)packages.count]
-                                    : tr(@"No game files (NSP, NSZ, XCI, XCZ) were found.", @"Файлы игр (NSP, NSZ, XCI, XCZ) не найдены."),
-                     self.prodKeys ? tr(@"prod.keys: found", @"prod.keys: найден") : tr(@"prod.keys was not found.", @"Файл prod.keys не найден."), put]
-            unpack:nil bar:NO buttons:self.backButtons];
-        return;
+    [self collect];
+    NSString *keyFile = [self chosen:@"KeysFile"], *folder = [self chosen:@"GamesFolder"], *files = [self chosen:@"GameFiles"], *gone = tr(@"%@ is not there now", @"%@ сейчас недоступен");
+    NSString *keyText = keyFile && !self.prodKeys ? [NSString stringWithFormat:gone, short_path(keyFile)] : self.prodKeys ? short_path(self.prodKeys) : tr(@"not found", @"не найден");
+    NSString *folderText = !folder ? (files ? tr(@"not chosen", @"не выбрана") : tr(@"not chosen, the usual places are searched", @"не выбрана, ищу в обычных местах"))
+                                   : is_dir(folder) ? short_path(folder) : [NSString stringWithFormat:tr(@"%@ is not there now", @"%@ сейчас недоступна"), short_path(folder)];
+    NSString *fileText = files ? [NSString stringWithFormat:@"%lu", (unsigned long)[files componentsSeparatedByString:@"\n"].count] : tr(@"not chosen", @"не выбраны");
+    NSArray<NSArray<NSString *> *> *rows = @[
+        @[[NSString stringWithFormat:@"prod.keys: %@", keyText], tr(@"Choose the file", @"Выбрать файл"), @"chooseKeys:"],
+        @[[NSString stringWithFormat:tr(@"Folder with games: %@", @"Папка с играми: %@"), folderText], tr(@"Choose the folder", @"Выбрать папку"), @"chooseFolder:"],
+        @[[NSString stringWithFormat:tr(@"Single files: %@", @"Отдельные файлы: %@"), fileText], tr(@"Choose files", @"Выбрать файлы"), @"chooseFiles:"]];
+    const BOOL ready = self.prodKeys && self.packages.count, chosen = keyFile || folder || files;
+    NSString *result = self.packages.count ? [NSString stringWithFormat:tr(@"Game files found: %lu", @"Файлов игр найдено: %lu"), (unsigned long)self.packages.count]
+                                           : tr(@"No game files (NSP, NSZ, XCI, XCZ) were found.", @"Файлы игр (NSP, NSZ, XCI, XCZ) не найдены.");
+    const CGFloat w = 720, row = 44, pad = 16, h = pad * 2 + row * (CGFloat)(rows.count + (note ? 3 : 2));
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    CGFloat y = h - pad - row;
+    for (NSArray<NSString *> *r in rows) {
+        [self label:r[0] at:NSMakeRect(pad, y, 480, row - 12) in:v];
+        [self button:r[1] action:NSSelectorFromString(r[2]) at:NSMakeRect(w - pad - 190, y, 190, row - 12) in:v];
+        y -= row;
     }
+    if (note) {
+        [self label:note at:NSMakeRect(pad, y, w - 2 * pad, row - 12) in:v];
+        y -= row;
+    }
+    self.bar = nil;
+    self.status = [self label:result at:NSMakeRect(pad, y, w - 2 * pad, row - 12) in:v];
+    y -= row;
+    [self button:tr(@"Back", @"Назад") action:@selector(reload:) at:NSMakeRect(pad, y, 180, row - 12) in:v];
+    if (chosen) [self button:tr(@"Forget the choice", @"Сбросить выбор") action:@selector(forgetChoice:) at:NSMakeRect(pad + 196, y, 180, row - 12) in:v];
+    NSButton *next = [self button:tr(@"Show the games", @"Показать игры") action:@selector(readPackages:) at:NSMakeRect(w - pad - 190, y, 190, row - 12) in:v];
+    next.enabled = ready;
+    self.window.contentView = v;
+}
+
+// The system's own panel. done gets the paths, or nil when the player chose nothing
+- (void)panel:(NSString *)message folders:(BOOL)folders many:(BOOL)many done:(void (^)(NSArray<NSString *> *))done {
+    NSOpenPanel *p = [NSOpenPanel openPanel];
+    p.canChooseFiles = !folders;
+    p.canChooseDirectories = folders;
+    p.allowsMultipleSelection = many;
+    p.message = message;
+    NSDate *asked = [NSDate date];
+    __weak AppDelegate *me = self;
+    [p beginWithCompletionHandler:^(NSInteger answer) {
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        if (answer == NSModalResponseOK)
+            for (NSURL *u in p.URLs) if (u.path.length && [u.path rangeOfString:@"\n"].location == NSNotFound) [paths addObject:u.path];
+        const double took = -asked.timeIntervalSinceNow;
+        NSLog(@"NxNative: the panel answered %ld after %.1f s, %lu paths", (long)answer, took, (unsigned long)paths.count);
+        if (paths.count) { done(paths); return; }
+        // No one cancels that fast: a Machlator without a panel answers so by itself
+        NSString *none = answer != NSModalResponseOK && took < 0.3
+            ? [NSString stringWithFormat:tr(@"This Machlator cannot choose files yet: update it, or put them into %@.", @"Эта версия Machlator ещё не умеет выбирать файлы: обновите её или положите файлы в %@."), short_path(games_dir())] : nil;
+        [me setup:none];
+    }];
+}
+
+- (void)chooseKeys:(id)sender {
+    (void)sender;
+    __weak AppDelegate *me = self;
+    [self panel:tr(@"Choose your prod.keys", @"Выберите свой prod.keys") folders:NO many:NO done:^(NSArray<NSString *> *paths) {
+        struct stat st;
+        if (stat([paths[0] UTF8String], &st) || !S_ISREG(st.st_mode) || st.st_size > 4 << 20) {   // a few hundred lines of text: a package picked by mistake would be read whole
+            [me setup:[NSString stringWithFormat:tr(@"%@ is not a file of keys.", @"%@: это не файл ключей."), short_path(paths[0])]];
+            return;
+        }
+        [me choose:paths[0] for:@"KeysFile"];
+        [me setup:nil];
+    }];
+}
+
+- (void)chooseFolder:(id)sender {
+    (void)sender;
+    __weak AppDelegate *me = self;
+    [self panel:tr(@"Choose the folder with your games", @"Выберите папку с играми") folders:YES many:NO done:^(NSArray<NSString *> *paths) {
+        [me choose:paths[0] for:@"GamesFolder"];
+        [me setup:nil];
+    }];
+}
+
+// Adds to the files chosen before: a game, its update and its DLC can lie in different folders
+- (void)chooseFiles:(id)sender {
+    (void)sender;
+    __weak AppDelegate *me = self;
+    [self panel:tr(@"Choose the game, its update and its DLC", @"Выберите игру, её обновление и DLC") folders:NO many:YES done:^(NSArray<NSString *> *paths) {
+        NSString *was = [me chosen:@"GameFiles"], *wrong = nil;
+        NSMutableArray<NSString *> *all = [NSMutableArray array];
+        if (was) [all addObjectsFromArray:[was componentsSeparatedByString:@"\n"]];
+        for (NSString *p in paths) {
+            if (!is_package(p)) wrong = p;
+            else if (![all containsObject:p]) [all addObject:p];
+        }
+        [me choose:[all componentsJoinedByString:@"\n"] for:@"GameFiles"];
+        [me setup:wrong ? [NSString stringWithFormat:tr(@"%@ is not an NSP, NSZ, XCI or XCZ file.", @"%@: это не NSP, NSZ, XCI или XCZ."), short_path(wrong)] : nil];
+    }];
+}
+
+- (void)forgetChoice:(id)sender {
+    (void)sender;
+    for (NSString *k in @[@"KeysFile", @"GamesFolder", @"GameFiles"]) [self choose:nil for:k];
+    [self setup:nil];
+}
+
+- (void)readPackages:(id)sender {
+    (void)sender;
+    if (self.busy || !self.prodKeys || !self.packages.count) return;
     [self page:@[tr(@"Reading the game files…", @"Читаю файлы игр…")] unpack:nil bar:NO buttons:@[]];
     __weak AppDelegate *me = self;
     [self run:"nxu_scan" with:@[] done:^(NxJob *job) { [me scanned:job]; }];
