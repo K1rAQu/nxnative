@@ -59,7 +59,7 @@ if nm -u "$F/libdmsh_xlate.dylib" | grep -E 'CCCrypt|NOCANCEL|_sysctlnametomib$|
 clang -O2 -Wall -Wextra -arch arm64 -mmacosx-version-min=13.0 -o "$APP/Contents/Resources/engine/nxnative-game" "$HERE/translate/launcher.c"
 cp "$WORK/python/lib/python$PY/LICENSE.txt" "$APP/Contents/Resources/licenses/python.txt"
 for p in capstone lz4; do
-    l="$(find "$WORK/packages" -ipath "*/$p-*.dist-info/*" -iname 'LICEN*' | head -1)"
+    l="$(find "$WORK/packages" -type f -ipath "*/$p-*.dist-info/*" -iname 'LICEN*' | head -1)"   # a file: newer wheels have a folder licenses
     [[ -n "$l" ]] || { echo "no licence in the package $p" >&2; exit 1; }
     cp "$l" "$APP/Contents/Resources/licenses/python-$p.txt"
 done
