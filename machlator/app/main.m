@@ -13,7 +13,8 @@
 //
 // Add: the player's own NSP, NSZ, XCI and XCZ files are unpacked here, with their own prod.keys (machlator/unpack, a library in this process). The packages and the keys are only read,
 // where they lie: the player picks them with the system's panel, and what is not picked is looked for in the usual places. The result goes into the folder "NxNative Games" beside this app's own folder: Machlator deletes an app's own folder with the app.
-// An unpacked game cannot be started yet: its code and shaders are not translated on the device so far.
+// Prepare: an unpacked game's code is rewritten here (machlator/translate, Python and nxnative's own rewriter in this process) and its files become an app beside it, which this window starts as
+// any other. Its shaders are translated while it runs, each when the game first asks for it, by the same library in the engine's process.
 #import <Cocoa/Cocoa.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -30,6 +31,7 @@
 @property(copy) NSString *version;
 @property(copy) NSString *chain;     // the shader chain it was packed with
 @property(copy) NSString *problem;   // why it cannot be started, nil when it can
+@property BOOL onDevice;             // made here (machlator/translate/nxpack.py): it always runs with this app's engine and translator
 @end
 @implementation NxGame
 @end
@@ -81,9 +83,22 @@ static BOOL copy_file(NSString *from, NSString *to) {
     return ok;
 }
 
+// Whether to is a copy of from made after it (a new version of this app brings another engine)
+static BOOL same_file(NSString *from, NSString *to) {
+    struct stat a, b;
+    return !stat(from.UTF8String, &a) && !stat(to.UTF8String, &b) && a.st_size == b.st_size && b.st_mtime >= a.st_mtime;
+}
+
 // Puts the engine the game is to run with in its place; nil, or why that did not work
 static NSString *set_engine(NxGame *g, BOOL shared) {
     NSString *host = join(g.path, @"Contents/MacOS/dmhost"), *own = [host stringByAppendingString:@".own"];
+    if (g.onDevice) {
+        if (!engine_chain()) return tr(@"this app has no engine inside", @"в этом приложении нет движка");
+        if (!same_file(engine_path(), host) && !copy_file(engine_path(), host)) return tr(@"the engine could not be copied into it", @"не удалось скопировать в неё движок");
+        // Where its launcher finds the shader translator (machlator/translate/launcher.c): this app may have moved since the last start
+        NSString *me = [join(NSBundle.mainBundle.bundlePath, @"Contents") stringByAppendingString:@"\n"];
+        return [me writeToFile:join(g.path, @"Contents/Resources/nxnative.txt") atomically:YES encoding:NSUTF8StringEncoding error:NULL] ? nil : tr(@"its folder cannot be written to", @"в её папку не удаётся записать");
+    }
     if (!shared && is_file(own)) {
         if (rename(own.UTF8String, host.UTF8String)) return tr(@"its own engine could not be put back", @"не удалось вернуть её движок");
         NSLog(@"NxNative: %@ has its own engine again", g.path);
@@ -116,6 +131,7 @@ static NxGame *inspect(NSString *app) {
     g.name = name.length ? name : tid;
     g.version = info[@"CFBundleShortVersionString"] ?: @"";
     g.chain = info[@"DMChain"];
+    g.onDevice = [info[@"NXOnDevice"] boolValue];
     NSString *data = join(contents, @"PlugIns/GameData.bundle/Contents/Resources"), *old = join(contents, @"Resources");
     if (!is_dir(join(contents, @"Resources/dm"))) g.problem = tr(@"its translated code is missing", @"нет переписанного кода игры");
 
@@ -135,6 +151,11 @@ static void scan(NSString *dir, int depth, NSMutableDictionary<NSString *, NxGam
     }
 }
 
+static NSString *games_dir(void) {
+    NSString *above = parent_of(parent_of(NSBundle.mainBundle.bundlePath));
+    return join(above.length > 1 ? above : NSHomeDirectory(), @"NxNative Games");
+}
+
 static NSArray<NxGame *> *all_games(void) {
     NSMutableDictionary *found = [NSMutableDictionary dictionary];
     NSString *home = parent_of(NSBundle.mainBundle.bundlePath);   // the folder this app lies in
@@ -142,6 +163,7 @@ static NSArray<NxGame *> *all_games(void) {
     scan(join(home, @"Games"), 1, found);
     NSString *above = parent_of(home);
     if (above.length > 1) scan(above, 1, found);
+    scan(games_dir(), 1, found);   // the games made ready here, each in its <title ID>_build
     return [found.allValues sortedArrayUsingComparator:^NSComparisonResult(NxGame *a, NxGame *b) {
         NSComparisonResult r = [a.name caseInsensitiveCompare:b.name];
         return r != NSOrderedSame ? r : [a.path caseInsensitiveCompare:b.path];
@@ -149,11 +171,6 @@ static NSArray<NxGame *> *all_games(void) {
 }
 
 // ---- unpacking ----
-
-static NSString *games_dir(void) {
-    NSString *above = parent_of(parent_of(NSBundle.mainBundle.bundlePath));
-    return join(above.length > 1 ? above : NSHomeDirectory(), @"NxNative Games");
-}
 
 // A folder made by the library: the lines of its nxnative-game.txt, nil for any other
 static NSDictionary<NSString *, NSString *> *unpacked_info(NSString *dir) {
@@ -219,11 +236,12 @@ typedef struct { int32_t stage, cancel; int64_t done, total; char detail[256]; }
 typedef int (*nxu_call)(const char *args, char *out, int size, nxu_progress *progress);
 static nxu_progress g_progress;
 
-// One of the library's two calls; nil with the reason in why when the library is not there or does not load
+// A call of one of the two libraries, nxu_ of the unpacking one and nxt_ of the translating one; nil with the reason in why when the library is not there or does not load
 static nxu_call unpack_call(const char *name, NSString **why) {
-    static void *lib;
-    if (!lib) lib = dlopen(join(NSBundle.mainBundle.bundlePath, @"Contents/Frameworks/libnxunpack.dylib").UTF8String, RTLD_NOW | RTLD_LOCAL);
-    void *f = lib ? dlsym(lib, name) : NULL;
+    static void *libs[2];
+    const int which = !strncmp(name, "nxt_", 4);
+    if (!libs[which]) libs[which] = dlopen(join(NSBundle.mainBundle.bundlePath, which ? @"Contents/Frameworks/libnxtranslate.dylib" : @"Contents/Frameworks/libnxunpack.dylib").UTF8String, RTLD_NOW | RTLD_LOCAL);
+    void *f = libs[which] ? dlsym(libs[which], name) : NULL;
     if (!f) { const char *e = dlerror(); *why = (e ? [NSString stringWithUTF8String:e] : nil) ?: @"?"; }
     return (nxu_call)f;
 }
@@ -287,8 +305,10 @@ static NSString *failure_text(int code, NSString *text) {
 @property BOOL starting;
 @property BOOL busy;                                  // the library works
 @property(copy) NSArray<NSString *> *packages;        // what Add found
-@property(copy) NSString *prodKeys, *titleKeys;
+@property(copy) NSString *prodKeys, *titleKeys, *unpackingTitle;
 @property(copy) NSArray<NSArray<NSString *> *> *found;   // the library's lines about them, split at tabs
+@property(copy) NSArray<NSArray<NSString *> *> *toPrepare;   // the unpacked games' folders and names
+@property(strong) NSDate *since;
 @property(strong) NSProgressIndicator *bar;
 @property(strong) NSTimer *timer;
 @end
@@ -326,13 +346,18 @@ static NSString *failure_text(int code, NSString *text) {
     if (self.busy) return;
     self.games = all_games();
     NSMutableArray<NSString *> *unpacked = [NSMutableArray array];
+    NSMutableArray<NSArray<NSString *> *> *prepare = [NSMutableArray array];   // the first lines of unpacked
     for (NSString *n in entries(games_dir())) {
         NSDictionary *d = [n hasSuffix:@"_build"] ? unpacked_info(join(games_dir(), n)) : nil;
         if (!d) continue;
-        NSString *name = [d[@"name"] length] ? d[@"name"] : n;
-        [unpacked addObject:[d[@"state"] isEqualToString:@"unpacked"]
-            ? [NSString stringWithFormat:tr(@"%@ (%@): unpacked, cannot be started yet", @"%@ (%@): распакована, запускать пока нельзя"), name, d[@"display"] ?: @""]
-            : [NSString stringWithFormat:tr(@"%@: the unpacking was cut off, add it again", @"%@: распаковка прервалась, добавьте ещё раз"), name]];
+        NSString *name = [d[@"name"] length] ? d[@"name"] : n, *folder = join(games_dir(), n);
+        if ([d[@"state"] isEqualToString:@"ready"] && [d[@"app"] length] && is_dir(join(folder, d[@"app"]))) continue;   // among the games above
+        if ([d[@"state"] isEqualToString:@"unpacked"] || [d[@"state"] isEqualToString:@"ready"]) {
+            [unpacked insertObject:[NSString stringWithFormat:tr(@"%@ (%@): unpacked, its code is not prepared yet", @"%@ (%@): распакована, код ещё не подготовлен"), name, d[@"display"] ?: @""] atIndex:prepare.count];
+            [prepare addObject:@[folder, name]];
+        } else {
+            [unpacked addObject:[NSString stringWithFormat:tr(@"%@: the unpacking was cut off, add it again", @"%@: распаковка прервалась, добавьте ещё раз"), name]];
+        }
     }
     const CGFloat w = 720, row = 44, pad = 16;
     NSString *chain = engine_chain();
@@ -355,9 +380,11 @@ static NSString *failure_text(int code, NSString *text) {
         b.tag = (NSInteger)i;
         b.enabled = !g.problem;
     }
-    for (NSString *text in unpacked) {
-        [self label:text at:NSMakeRect(pad, y, w - 2 * pad, row - 12) in:v];
-        y -= row;
+    self.toPrepare = prepare;
+    for (NSUInteger i = 0; i < unpacked.count; i++, y -= row) {
+        const BOOL can = i < prepare.count;
+        [self label:unpacked[i] at:NSMakeRect(pad, y, can ? 520 : w - 2 * pad, row - 12) in:v];
+        if (can) [self button:tr(@"Prepare", @"Подготовить") action:@selector(prepare:) at:NSMakeRect(w - pad - 150, y, 150, row - 12) in:v].tag = (NSInteger)i;
     }
     self.shared = nil;
     if (chain) {
@@ -374,6 +401,7 @@ static NSString *failure_text(int code, NSString *text) {
     [self button:tr(@"Quit", @"Выйти") action:@selector(quit:) at:NSMakeRect(w - pad - 120, y, 120, row - 12) in:v];
     self.window.contentView = v;
     NSLog(@"NxNative: %lu games found near %@", (unsigned long)self.games.count, NSBundle.mainBundle.bundlePath);
+    for (NSString *s in unpacked) NSLog(@"NxNative:   %@", s);
     for (NxGame *g in self.games) NSLog(@"NxNative:   %@ %@ %@%@", g.titleID, g.version, g.path, g.problem ? [@" - " stringByAppendingString:g.problem] : @"");
 }
 
@@ -617,7 +645,7 @@ static NSString *failure_text(int code, NSString *text) {
                 NSDictionary *was = unpacked_info(join(games_dir(), [f[1] stringByAppendingString:@"_build"]));
                 unpack[@(lines.count)] = @(found.count);
                 [lines addObject:[NSString stringWithFormat:tr(@"%@ (%@), DLC: %@, up to %@%@", @"%@ (%@), DLC: %@, займёт до %@%@"), name, f[3], f[5], size_text(f[6].longLongValue),
-                                  [was[@"state"] isEqualToString:@"unpacked"] ? tr(@", already unpacked", @", уже распакована") : @""]];
+                                  [was[@"state"] isEqualToString:@"unpacked"] || [was[@"state"] isEqualToString:@"ready"] ? tr(@", already unpacked", @", уже распакована") : @""]];
                 [found addObject:f];
             }
         }
@@ -637,6 +665,7 @@ static NSString *failure_text(int code, NSString *text) {
     NSLog(@"NxNative: unpacking %@ %@ into %@, %lld bytes free", f[1], name, dir, free_bytes(dir));
     [self page:@[[NSString stringWithFormat:tr(@"Unpacking %@. Keep this window open.", @"Распаковывается %@. Не закрывайте это окно."), name], tr(@"Starting…", @"Начинаю…")]
         unpack:nil bar:YES buttons:@[@[tr(@"Stop", @"Остановить"), @"stopUnpacking:"]]];
+    self.unpackingTitle = f[1];
     NSDate *from = [NSDate date];
     __weak AppDelegate *me = self;
     [self run:"nxu_unpack" with:@[f[1], dir, [NSString stringWithFormat:@"%lld", free_bytes(dir)]] done:^(NxJob *job) {
@@ -656,6 +685,14 @@ static NSString *failure_text(int code, NSString *text) {
         case 3: what = tr(@"The game's code", @"Код игры"); break;
         case 4: what = tr(@"The game's files", @"Файлы игры"); break;
         case 5: what = @"DLC"; break;
+        case 10: {   // one module after another: the first is most of it, so the time shows that it goes on
+            const int s = (int)-self.since.timeIntervalSinceNow;
+            self.status.stringValue = [NSString stringWithFormat:tr(@"Rewriting the code: %s, %@ of %@ done, %d:%02d", @"Переписываю код: %s, готово %@ из %@, прошло %d:%02d"),
+                                       g_progress.detail, size_text(done), size_text(total), s / 60, s % 60];
+            self.bar.doubleValue = total > 0 ? 100.0 * (double)done / (double)total : 0;
+            return;
+        }
+        case 11: what = tr(@"Putting the game together", @"Собираю игру"); break;
         default: what = tr(@"Reading the game files", @"Читаю файлы игр"); break;
     }
     self.status.stringValue = total > 0 ? [NSString stringWithFormat:tr(@"%@: %@ of %@", @"%@: %@ из %@"), what, size_text(done), size_text(total)] : what;
@@ -672,9 +709,62 @@ static NSString *failure_text(int code, NSString *text) {
     [self.timer invalidate];
     self.timer = nil;
     NSLog(@"NxNative: unpacking ended after %.0f s: %d %@", seconds, job.result, job.text);
+    if (!job.result) {   // the folder is the library's own answer: its last line
+        NSString *folder = nil;
+        for (NSString *n in entries(games_dir())) {
+            NSDictionary *d = [n hasSuffix:@"_build"] ? unpacked_info(join(games_dir(), n)) : nil;
+            if ([d[@"state"] isEqualToString:@"unpacked"] && [(NSString *)d[@"title"] isEqualToString:self.unpackingTitle ?: @""]) folder = join(games_dir(), n);
+        }
+        if (folder) { [self prepareGame:folder name:name]; return; }
+    }
     NSString *line = job.result ? [NSString stringWithFormat:tr(@"%@ was not unpacked: %@", @"%@ не распакована: %@"), name, failure_text(job.result, job.text)]
-                                : [NSString stringWithFormat:tr(@"%@ is unpacked, it took %.0f s. It cannot be started yet.", @"%@ распакована за %.0f с. Запускать её пока нельзя."), name, seconds];
+                                : [NSString stringWithFormat:tr(@"%@ is unpacked, it took %.0f s.", @"%@ распакована за %.0f с."), name, seconds];
     [self page:@[line, [NSString stringWithFormat:tr(@"Folder: %@", @"Папка: %@"), games_dir()]] unpack:nil bar:NO buttons:self.backButtons];
+}
+
+- (void)prepare:(NSButton *)b {
+    const NSInteger i = b.tag;
+    if (self.busy || self.starting || i < 0 || (NSUInteger)i >= self.toPrepare.count) return;
+    [self prepareGame:self.toPrepare[(NSUInteger)i][0] name:self.toPrepare[(NSUInteger)i][1]];
+}
+
+// The code of an unpacked game, on a thread of its own like the unpacking
+- (void)prepareGame:(NSString *)folder name:(NSString *)name {
+    NSLog(@"NxNative: preparing %@, %lld bytes free", folder, free_bytes(folder));
+    [self page:@[[NSString stringWithFormat:tr(@"Preparing %@. A large game takes many minutes; keep this window open.", @"Подготавливаю %@. Большая игра займёт много минут, не закрывайте это окно."), name], tr(@"Starting…", @"Начинаю…")]
+        unpack:nil bar:YES buttons:@[@[tr(@"Stop", @"Остановить"), @"stopUnpacking:"]]];
+    NSString *why = nil;
+    NxJob *job = [NxJob new];
+    job.call = unpack_call("nxt_prepare", &why);
+    job.args = [@[folder, join(NSBundle.mainBundle.bundlePath, @"Contents/Resources/engine/nxnative-game"), g_russian ? @"ru-RU" : @"en-US"] componentsJoinedByString:@"\n"];
+    self.since = [NSDate date];
+    __weak AppDelegate *me = self;
+    job.done = ^(NxJob *j) { [me prepared:j name:name]; };
+    self.busy = YES;
+    if (job.call && start_job(job)) {
+        self.timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(progress:) userInfo:nil repeats:YES];
+        return;
+    }
+    job.result = -1;
+    job.text = why ?: tr(@"no thread could be started", @"не удалось запустить поток");
+    job.done(job);
+}
+
+- (void)prepared:(NxJob *)job name:(NSString *)name {
+    self.busy = NO;
+    [self.timer invalidate];
+    self.timer = nil;
+    const double took = -self.since.timeIntervalSinceNow;
+    NSLog(@"NxNative: preparing ended after %.0f s: %d %@", took, job.result, job.text);
+    if (job.result) {
+        NSString *reason = job.result == 6 || job.result == 7 ? failure_text(job.result, @"") : job.text;
+        [self page:@[[NSString stringWithFormat:tr(@"%@ was not prepared: %@", @"%@ не подготовлена: %@"), name, reason]] unpack:nil bar:NO buttons:@[@[tr(@"Back", @"Назад"), @"reload:"]]];
+        return;
+    }
+    NSMutableArray *lines = [NSMutableArray arrayWithObject:[NSString stringWithFormat:tr(@"%@ is ready, it took %.0f s.", @"%@ готова, это заняло %.0f с."), name, took]];
+    if ([job.text hasSuffix:@"\nuntried"]) [lines addObject:tr(@"nxnative was not tried with this version of the game: it may not work.", @"Именно эту версию игры nxnative не проверял: она может не заработать.")];
+    [lines addObject:tr(@"Its shaders are translated while it runs: the first loading is long and new places stutter, later starts are faster.", @"Шейдеры переводятся во время игры: первая загрузка долгая и в новых местах будут подтормаживания, дальше быстрее.")];
+    [self page:lines unpack:nil bar:NO buttons:@[@[tr(@"To the games", @"К играм"), @"reload:"]]];
 }
 
 - (void)sharedChanged:(NSButton *)b {
@@ -714,8 +804,11 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc > 1 && !strcmp(argv[1], "--check-library")) {   // the build's own check
             NSString *why = nil;
-            const BOOL ok = unpack_call("nxu_scan", &why) && unpack_call("nxu_unpack", &why);
-            printf("%s\n", ok ? "the unpacking library is there" : why.UTF8String);
+            BOOL ok = unpack_call("nxu_scan", &why) && unpack_call("nxu_unpack", &why);
+            nxu_call prepare = ok ? unpack_call("nxt_prepare", &why) : NULL;
+            char out[512] = "";
+            if (ok) ok = prepare && prepare("/nowhere\n-\nen-US", out, sizeof out, NULL) == 1;   // Python started and its own code answered
+            printf("%s\n", ok ? "both libraries are there" : why ? why.UTF8String : out);
             return !ok;
         }
         g_russian = [NSLocale.preferredLanguages.firstObject hasPrefix:@"ru"];

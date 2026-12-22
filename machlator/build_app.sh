@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# NxNative.app for Machlator and its disk image: the library window (machlator/app/main.m) with one engine for every game inside.
+# NxNative.app for Machlator and its disk image: the library window (machlator/app/main.m) with one engine for every game inside, the library that unpacks packages (machlator/unpack) and
+# the one that translates a game's code and shaders on the device (machlator/translate: Python, the shader translator and spirv-cross in one process).
 #   machlator/build_app.sh            builds the engine and the app into machlator/dist, and NxNative-Machlator.dmg beside it
 # Needs a Mac with the Xcode the project supports (README) and its Metal toolchain, and the .NET SDK 10 (DOTNET_ROOT) for the unpacking library. CCACHE is passed on to the engine's make.
 set -euo pipefail
@@ -30,6 +31,36 @@ if nm -u "$UNPACK" | grep -E 'CCCrypt|NOCANCEL|_sysctlnametomib$|_task_threads$'
 cp "$HERE/unpack/LICENSES.txt" "$APP/Contents/Resources/licenses/unpack.txt"
 cp "$DOTNET_ROOT/LICENSE.txt" "$APP/Contents/Resources/licenses/dotnet.txt"
 cp "$DOTNET_ROOT/ThirdPartyNotices.txt" "$APP/Contents/Resources/licenses/dotnet-notices.txt"
+
+# The translating library. Python for embedding: python-build-standalone and two wheels, pinned
+PY=3.14 PY_VERSION=3.14.11 PY_TAG=20261215 PY_SHA=31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c
+curl -fsSL --retry 3 -o "$WORK/python.tar.gz" \
+    "https://github.com/astral-sh/python-build-standalone/releases/download/$PY_TAG/cpython-$PY_VERSION%2B$PY_TAG-aarch64-apple-darwin-install_only_stripped.tar.gz"
+echo "$PY_SHA  $WORK/python.tar.gz" | shasum -a 256 -c -
+tar -xzf "$WORK/python.tar.gz" -C "$WORK"
+"$WORK/python/bin/python3" -m pip install --quiet --disable-pip-version-check --only-binary :all: --no-deps --no-compile --target "$WORK/packages" capstone==5.0.9 lz4==4.4.5
+TRANSLATE="$APP/Contents/Resources/translate"
+"$WORK/python/bin/python3" "$HERE/translate/stage.py" "$TRANSLATE" "$WORK/python" "$WORK/packages"
+LIBPY="$TRANSLATE/python/lib/libpython$PY.dylib"
+chmod u+w "$LIBPY"
+install_name_tool -id "@loader_path/../Resources/translate/python/lib/libpython$PY.dylib" "$LIBPY" 2>/dev/null
+F="$APP/Contents/Frameworks"
+clang -O2 -Wall -Wextra -arch arm64 -mmacosx-version-min=13.0 -dynamiclib -install_name @rpath/libnxtranslate.dylib -I "$WORK/python/include/python$PY" -o "$F/libnxtranslate.dylib" "$HERE/translate/host.c" "$LIBPY"
+SC="$ROOT/dm/third_party/spirv-cross"
+clang++ -std=c++17 -O2 -fvisibility=hidden -arch arm64 -mmacosx-version-min=13.0 -dynamiclib -install_name @rpath/libspirv_cross_nx.dylib -I "$SC" -I "$SC/.." -o "$F/libspirv_cross_nx.dylib" \
+    "$HERE/translate/lib/spirv_cross_lib.cpp" "$SC"/{spirv_cfg,spirv_cross,spirv_cross_parsed_ir,spirv_glsl,spirv_msl,spirv_parser}.cpp
+dotnet publish "$HERE/translate/lib/xlate_lib.csproj" -c Release -r osx-arm64 -nologo -v quiet --artifacts-path "$WORK/artifacts_x" -o "$WORK/xlate" "-p:AesObject=$WORK/aes.o" "-p:NocancelObject=$WORK/nocancel.o" "-p:KernelObject=$WORK/kernel.o"
+cp "$WORK/xlate/libdmsh_xlate.dylib" "$F/"
+strip -x "$F"/{libnxtranslate,libspirv_cross_nx,libdmsh_xlate}.dylib
+if nm -u "$F/libdmsh_xlate.dylib" | grep -E 'CCCrypt|NOCANCEL|_sysctlnametomib$|_task_threads$' | grep -v '_close$NOCANCEL'; then echo "libdmsh_xlate.dylib still asks the system for what Machlator lacks" >&2; exit 1; fi
+clang -O2 -Wall -Wextra -arch arm64 -mmacosx-version-min=13.0 -o "$APP/Contents/Resources/engine/nxnative-game" "$HERE/translate/launcher.c"
+cp "$WORK/python/lib/python$PY/LICENSE.txt" "$APP/Contents/Resources/licenses/python.txt"
+for p in capstone lz4; do
+    l="$(find "$WORK/packages" -ipath "*/$p-*.dist-info/*" -iname 'LICEN*' | head -1)"
+    [[ -n "$l" ]] || { echo "no licence in the package $p" >&2; exit 1; }
+    cp "$l" "$APP/Contents/Resources/licenses/python-$p.txt"
+done
+cp "$ROOT/dm/third_party/ryujinx/LICENSE.txt" "$APP/Contents/Resources/licenses/ryujinx.txt"
 # Not Contents/MacOS/dmhost with a Contents/Resources/dm: that pair is how a packed game is recognised
 cp "$ROOT/dm/host/gen/machlator/dmhost" "$APP/Contents/Resources/engine/dmhost"
 strip -S "$APP/Contents/Resources/engine/dmhost"
@@ -74,7 +105,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP/Contents/Resources/engine/dmhost"
-codesign --force --sign - "$UNPACK"
+codesign --force --sign - "$UNPACK" "$F"/{libnxtranslate,libspirv_cross_nx,libdmsh_xlate}.dylib "$APP/Contents/Resources/engine/nxnative-game"
+find "$TRANSLATE" \( -name '*.so' -o -name '*.dylib' \) -exec codesign --force --sign - {} +
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
 "$APP/Contents/MacOS/NxNative" --check-library

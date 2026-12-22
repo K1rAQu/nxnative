@@ -255,7 +255,9 @@ static class Unpack
             if (need + temp > free + old) throw new Fail(6, $"{need + temp - free - old}");
 
             began = true; File.WriteAllText(marker, "state=unpacking\n");
-            Remove(Path.Combine(dst, "extract")); Remove(Path.Combine(dst, "aoc")); Directory.CreateDirectory(ex);
+            Remove(Path.Combine(dst, "extract")); Remove(Path.Combine(dst, "aoc")); Remove(Path.Combine(dst, "translate"));
+            foreach (string app in Directory.GetDirectories(dst, "*.app*")) Remove(app);   // made of the files before these (machlator/translate/nxpack.py)
+            Directory.CreateDirectory(ex);
             var (name, display, _) = About(g, ks, ex);
             Log($"{app:x16} {name} {display}, base v{g.Base.Version}, update {(g.Update == null ? "none" : "v" + g.Update.Version)}, {g.Dlc.Count} DLC");
             Stage(S_CODE, name, Files(code()));

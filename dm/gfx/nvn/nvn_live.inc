@@ -1,7 +1,11 @@
 // A Mac development run may invoke the packer's translator for an unmapped NVN1 stage.
 // Keep its library and reflection in a separate cache and give the submit thread only
 // completed entries. The game still owns the control and code while SetShaders runs.
+//
+// DM_NVN_RUNTIME_LIBRARY names a library that translates in this process instead (nx_live_translate: the same request and answer), for a system that starts no child processes
+// (machlator/translate). It takes every NVN1 stage, the script vertex and pixel stages.
 #if TARGET_OS_OSX
+#include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
 
@@ -9,16 +13,22 @@ static NSMutableDictionary<NSString *, id> *g_live_shaders;
 static os_unfair_lock g_live_index = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t g_live_build = PTHREAD_MUTEX_INITIALIZER;
 static NSString *g_live_python, *g_live_compiler, *g_live_cache;
+static int (*g_live_library)(const char *profile, const char *cache, const char *chain, const char *request, const char *key);
 
 static void live_configure(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         const char *python = getenv("DM_NVN_RUNTIME_PYTHON");
         const char *compiler = getenv("DM_NVN_RUNTIME_COMPILER");
-        const char *temp = getenv("DM_TEMP");
-        if (python && *python && compiler && *compiler && temp && *temp) {
-            g_live_python = @(python);
-            g_live_compiler = @(compiler);
+        const char *temp = getenv("DM_TEMP"), *library = getenv("DM_NVN_RUNTIME_LIBRARY");
+        if (library && *library && temp && *temp) {
+            void *handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
+            if (handle) *(void **)&g_live_library = dlsym(handle, "nx_live_translate");
+            if (!g_live_library) MLOG("[RED] NVN runtime translator: %s", dlerror() ?: "?");
+        }
+        const int script = python && *python && compiler && *compiler && temp && *temp;
+        if (g_live_library || script) {
+            if (script) { g_live_python = @(python); g_live_compiler = @(compiler); }
             g_live_cache = [@(temp) stringByAppendingPathComponent:@"nvn-shaders"];
             g_live_shaders = [NSMutableDictionary dictionary];
         }
@@ -40,6 +50,14 @@ static NSString *live_artifact(NSString *name) {
     return [directory stringByAppendingPathComponent:name];
 }
 
+static NSDictionary *live_answer(NSString *request) {
+    NSData *result = [NSData dataWithContentsOfFile:[request stringByAppendingPathComponent:@"result.json"]];
+    id json = result ? [NSJSONSerialization JSONObjectWithData:result options:0 error:nil] : nil;
+    if (![json isKindOfClass:NSDictionary.class] || ![json[@"directory"] isKindOfClass:NSString.class] || ![json[@"stage"] isKindOfClass:NSString.class]) return nil;
+    if ([json[@"stage"] isEqual:@"vertex"] || [json[@"stage"] isEqual:@"pixel"]) return json;
+    return g_live_library && [@[@"compute", @"geometry", @"hull", @"domain"] containsObject:json[@"stage"]] ? json : nil;
+}
+
 static NSDictionary *live_build(NSString *key, const NVNshaderData *sd, uint32_t nctl, uint32_t ncode) {
     NSString *pattern = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nxnative-nvn.XXXXXX"];
     char directory[PATH_MAX];
@@ -51,6 +69,11 @@ static NSDictionary *live_build(NSString *key, const NVNshaderData *sd, uint32_t
     if ([control writeToFile:[request stringByAppendingPathComponent:@"control"] atomically:NO] &&
         [code writeToFile:[request stringByAppendingPathComponent:@"code"] atomically:NO]) {
         NSString *profile = [g_shmap_path stringByDeletingLastPathComponent];
+        if (g_live_library) {
+            if (!g_live_library(profile.fileSystemRepresentation, g_live_cache.fileSystemRepresentation, DMSH_CHAIN, directory, key.UTF8String)) entry = live_answer(request);
+            [NSFileManager.defaultManager removeItemAtPath:request error:nil];
+            return entry;
+        }
         const char *argv[] = {g_live_python.fileSystemRepresentation, "-B", g_live_compiler.fileSystemRepresentation,
                              profile.fileSystemRepresentation, g_live_cache.fileSystemRepresentation,
                              DMSH_CHAIN, directory, key.UTF8String, NULL};
@@ -61,13 +84,7 @@ static NSDictionary *live_build(NSString *key, const NVNshaderData *sd, uint32_t
         else {
             int status; pid_t waited;
             do { waited = waitpid(child, &status, 0); } while (waited < 0 && errno == EINTR);
-            if (waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                NSData *result = [NSData dataWithContentsOfFile:[request stringByAppendingPathComponent:@"result.json"]];
-                id json = result ? [NSJSONSerialization JSONObjectWithData:result options:0 error:nil] : nil;
-                if ([json isKindOfClass:NSDictionary.class] &&
-                    ([json[@"stage"] isEqual:@"vertex"] || [json[@"stage"] isEqual:@"pixel"]) &&
-                    [json[@"directory"] isKindOfClass:NSString.class]) entry = json;
-            }
+            if (waited == child && WIFEXITED(status) && WEXITSTATUS(status) == 0) entry = live_answer(request);
         }
     }
     [NSFileManager.defaultManager removeItemAtPath:request error:nil];
@@ -84,7 +101,9 @@ static void live_compile(NSString *key, const NVNshaderData *sd) {
     memcpy(&magic, code, sizeof magic);
     memcpy(&sph, code + 0x30, sizeof sph);
     unsigned type = (sph >> 10) & 15;
-    if (magic != 0x12345678 || (type != 0 && type != 1 && type != 5)) return;
+    // A compute stage has a magic of its own and no program header; types 2 to 4 are the tessellation and geometry stages
+    const int compute = magic == 0x12345679;
+    if (compute ? !g_live_library : magic != 0x12345678 || (type != 0 && type != 1 && type != 5 && !(g_live_library && type >= 2 && type <= 4))) return;
 
     dm_host_mutex_lock(&g_live_build);
     os_unfair_lock_lock(&g_live_index);
