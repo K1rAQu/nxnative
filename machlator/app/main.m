@@ -306,6 +306,7 @@ static NSString *failure_text(int code, NSString *text) {
 @property BOOL busy;                                  // the library works
 @property(copy) NSArray<NSString *> *packages;        // what Add found
 @property(copy) NSString *prodKeys, *titleKeys, *unpackingTitle;
+@property BOOL choosing;   // the system's panel is open
 @property(copy) NSArray<NSArray<NSString *> *> *found;   // the library's lines about them, split at tabs
 @property(copy) NSArray<NSArray<NSString *> *> *toPrepare;   // the unpacked games' folders and names
 @property(strong) NSDate *since;
@@ -530,6 +531,8 @@ static NSString *failure_text(int code, NSString *text) {
 
 // The system's own panel. done gets the paths, or nil when the player chose nothing
 - (void)panel:(NSString *)message folders:(BOOL)folders many:(BOOL)many done:(void (^)(NSArray<NSString *> *))done {
+    if (self.choosing) return;   // a second tap before the panel covers the window: Machlator answers a second panel "cancelled" at once, which reads as "no panel" below
+    self.choosing = YES;
     NSOpenPanel *p = [NSOpenPanel openPanel];
     p.canChooseFiles = !folders;
     p.canChooseDirectories = folders;
@@ -538,6 +541,7 @@ static NSString *failure_text(int code, NSString *text) {
     NSDate *asked = [NSDate date];
     __weak AppDelegate *me = self;
     [p beginWithCompletionHandler:^(NSInteger answer) {
+        me.choosing = NO;
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
         if (answer == NSModalResponseOK)
             for (NSURL *u in p.URLs) if (u.path.length && [u.path rangeOfString:@"\n"].location == NSNotFound) [paths addObject:u.path];
