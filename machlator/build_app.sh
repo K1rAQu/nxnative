@@ -21,12 +21,12 @@ clang -O2 -Wall -fobjc-arc -arch arm64 -mmacosx-version-min=13.0 -framework Coco
 # The unpacking library (machlator/unpack): .NET compiled to one native library, with an AES of its own in place of the system's
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-for c in aes nocancel; do clang -O2 -Wall -arch arm64 -mmacosx-version-min=13.0 -c -o "$WORK/$c.o" "$HERE/unpack/$c.c"; done
-dotnet publish "$HERE/unpack/nxunpack.csproj" -c Release -r osx-arm64 -nologo -v quiet --artifacts-path "$WORK/artifacts" -o "$WORK/unpack" "-p:AesObject=$WORK/aes.o" "-p:NocancelObject=$WORK/nocancel.o"
+for c in aes nocancel kernel; do clang -O2 -Wall -arch arm64 -mmacosx-version-min=13.0 -c -o "$WORK/$c.o" "$HERE/unpack/$c.c"; done
+dotnet publish "$HERE/unpack/nxunpack.csproj" -c Release -r osx-arm64 -nologo -v quiet --artifacts-path "$WORK/artifacts" -o "$WORK/unpack" "-p:AesObject=$WORK/aes.o" "-p:NocancelObject=$WORK/nocancel.o" "-p:KernelObject=$WORK/kernel.o"
 UNPACK="$APP/Contents/Frameworks/libnxunpack.dylib"
 cp "$WORK/unpack/libnxunpack.dylib" "$UNPACK"
 strip -x "$UNPACK"
-if nm -u "$UNPACK" | grep -E 'CCCrypt|NOCANCEL' | grep -v '_close$NOCANCEL'; then echo "libnxunpack.dylib still asks the system for what Machlator lacks" >&2; exit 1; fi
+if nm -u "$UNPACK" | grep -E 'CCCrypt|NOCANCEL|_sysctlnametomib$|_task_threads$' | grep -v '_close$NOCANCEL'; then echo "libnxunpack.dylib still asks the system for what Machlator lacks" >&2; exit 1; fi
 cp "$HERE/unpack/LICENSES.txt" "$APP/Contents/Resources/licenses/unpack.txt"
 cp "$DOTNET_ROOT/LICENSE.txt" "$APP/Contents/Resources/licenses/dotnet.txt"
 cp "$DOTNET_ROOT/ThirdPartyNotices.txt" "$APP/Contents/Resources/licenses/dotnet-notices.txt"
