@@ -10,6 +10,7 @@ import nso_asm
 import snowdrop_pools
 from loader_census import adrp, got_values, ldr64
 from monolith_fps import locate_interval_setter
+from nso_code import words_like
 from nso_match import Function, MatchError, _pc_relative, _relative, _signed, adrp_add_target, locator_searches
 
 
@@ -1756,8 +1757,7 @@ def _locate_redengine_histogram_clear_barrier_404(module):
     s_off = img.find(needle, text_end)
     if s_off < 0 or img.find(needle, s_off + 1) >= 0:
         raise MatchError('expected unique nvnCommandBufferBarrier string')
-    refs = [i for i in range(len(ws) - 1)
-            if (ws[i] & 0x9f00001f) == 0x90000001 and adrp_add_target(img, i * 4) == s_off]
+    refs = [at // 4 for at in words_like(img, 0, 4 * (len(ws) - 1), 0x9f00001f, 0x90000001) if adrp_add_target(img, at) == s_off]
     if len(refs) != 1:
         raise MatchError(f'expected 1 nvnCommandBufferBarrier string reference, found {len(refs)}')
 
@@ -2783,8 +2783,8 @@ def _hal_basil_hash_refs(module, hash_val):
     starts = sorted(module.functions)
     ends = [module.functions[s] for s in starts]
     hits = []
-    for i in range(len(words) - 5):
-        if (words[i] & 0xffffffe0) != w_lo or (words[i + 1] & 0xffffffe0) != w_hi or (words[i] & 31) != (words[i + 1] & 31):
+    for i in (at // 4 for at in words_like(module.image, 0, 4 * max(0, len(words) - 5), 0xffffffe0, w_lo)):
+        if (words[i + 1] & 0xffffffe0) != w_hi or (words[i] & 31) != (words[i + 1] & 31):
             continue
         pos = bisect.bisect_right(starts, i * 4) - 1
         if pos < 0 or not (starts[pos] <= i * 4 < ends[pos]):
@@ -3281,9 +3281,8 @@ def _locate_ktgl_batch_inflate_tasks(module):
             return starts[i]
         return None
 
-    for idx_abs, w_cap in enumerate(ws):
-        if (w_cap & 0xfffffc00) != 0xd34efc00:  # lsr xChunks, xRem, #14
-            continue
+    for at in words_like(module.image, 0, 4 * len(ws), 0xfffffc00, 0xd34efc00):  # lsr xChunks, xRem, #14
+        idx_abs, w_cap = at // 4, ws[at // 4]
         r_chunks, r_rem = w_cap & 31, (w_cap >> 5) & 31
         if not (19 <= r_chunks <= 28) or r_rem == 31 or r_chunks == r_rem:
             continue
@@ -3577,9 +3576,8 @@ def _locate_gsys_model_cmd_pool(module):
         return fn_s, got_pair[0], got_pair[1], mgr_alloc
 
     hits = []
-    for k, w in enumerate(ws):
-        if (w & 0xfffffc00) != 0x91080c00:   # add xTmp, xSize, #0x203
-            continue
+    for at in words_like(module.image, 0, 4 * len(ws), 0xfffffc00, 0x91080c00):   # add xTmp, xSize, #0x203
+        k, w = at // 4, ws[at // 4]
         r_tmp, r_size = w & 31, (w >> 5) & 31
         if r_tmp == 31 or r_size == 31 or r_tmp == r_size:
             continue

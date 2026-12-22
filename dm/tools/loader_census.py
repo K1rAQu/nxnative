@@ -27,7 +27,15 @@ def is_call(w): return (w & 0xfc000000) == 0x94000000 or (w & 0xfffffc1f) == 0xd
 def is_str_x0(w, base): return (w & 0xffc003ff) == 0xf9000000 | (base << 5) and ((w >> 10) & 0xfff) == 0   # str x0, [base]
 def str_x0(w): return ((w >> 5) & 31, ((w >> 10) & 0xfff) * 8) if (w & 0xffc0001f) == 0xf9000000 else None   # str x0, [base, #off] → (base, off)
 
+_got = (None, None)   # the last bytes object asked about, and its answer
 def got_values(img):
+    """relocated_words (below), kept for the image asked about last: several finders in a row look at the same one"""
+    global _got
+    if type(img) is not bytes: return relocated_words(img)
+    if _got[0] is not img and _got[0] != img: _got = (img, relocated_words(img))
+    return dict(_got[1])
+
+def relocated_words(img):
     """{address: the address it holds once relocated} for the image's relative relocations (RELA R_AARCH64_RELATIVE, and RELR, whose addend is in place)"""
     out = {}
     mod0 = struct.unpack_from('<I', img, 4)[0]
@@ -37,8 +45,8 @@ def got_values(img):
         t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
         if t == 0: break
         tags.setdefault(t, v)
-    for k in range(tags.get(8, 0) // 24):   # DT_RELA / DT_RELASZ: RELATIVE, and ABS64 / GLOB_DAT of a symbol the module defines (Balatro's glad pointers are exported)
-        off, info, add = struct.unpack_from('<QQq', img, tags[7] + k * 24)
+    n = tags.get(8, 0) // 24
+    for off, info, add in struct.iter_unpack('<QQq', bytes(img[tags[7]:tags[7] + 24 * n]) if n else b''):   # DT_RELA / DT_RELASZ: RELATIVE, and ABS64 / GLOB_DAT of a symbol the module defines (Balatro's glad pointers are exported)
         if info & 0xffffffff == 1027: out[off] = add
         elif info & 0xffffffff in (257, 1025) and 6 in tags:
             shndx, value = struct.unpack_from('<HQ', img, tags[6] + (info >> 32) * 24 + 6)

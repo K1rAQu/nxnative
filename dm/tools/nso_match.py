@@ -27,7 +27,7 @@ import hashlib
 import json
 import struct
 
-from nso_code import fde_ranges
+from nso_code import branches_into, fde_ranges, words_like
 
 
 class MatchError(ValueError):
@@ -198,15 +198,13 @@ class Image:
 
     def callers(self, name):
         """{function start: [offsets in it of each bl to the imported symbol name]}: the complete unwind functions that call it directly"""
-        out, plt = {}, {}
-        words = self.text
-        for start, end in self.functions.items():
-            for i in range(start // 4, end // 4):
-                w = words[i]
-                if w & 0xfc000000 != 0x94000000: continue
-                target = 4 * i + _signed(w & 0x3ffffff, 26) * 4
-                if target not in plt: plt[target] = self._plt_import(target) == name
-                if plt[target]: out.setdefault(start, []).append(4 * i - start)
+        end = 4 * len(self.text)
+        stubs = [at - 12 for at in words_like(self.image, 0, min(self.text_end, len(self.image)) & ~3, 0xffffffff, 0xd61f0220) if self._plt_import(at - 12) == name]   # br x17, a PLT entry's last word
+        out, sites = {}, [at for _, at, _ in branches_into(self.image, 0, end, [(s, s + 4) for s in stubs], False) if self.image[at + 3] & 0xfc == 0x94]
+        if sites:
+            for start, end in self.functions.items():
+                at = sites[bisect.bisect_left(sites, start // 4 * 4):bisect.bisect_left(sites, end // 4 * 4)]
+                if at: out[start] = [a - start for a in at]
         return out
 
     def _callee(self, target):

@@ -221,13 +221,122 @@ static PyObject *m_with_register(PyObject *m, PyObject *args) {
     PyObject *l = PyList_New(0);
     for (Py_ssize_t i = 0; l && i + 4 <= b.len; i += 4) {
         uint32_t w; memcpy(&w, (const char *)b.buf + i, 4);
-        if ((w & 31) != r && (w >> 5 & 31) != r && (w >> 10 & 31) != r && (w >> 16 & 31) != r) continue;
+        if ((w & 0x7C000000) == 0x14000000 || w >> 24 == 0x54) continue;   // b, bl and b.cond name no register; cbz, tbz, adr, adrp and mov of a constant one, in the lowest bits
+        if ((w & 0x7C000000) == 0x34000000 || (w & 0x1F000000) == 0x10000000 || (w & 0x1F800000) == 0x12800000) { if ((w & 31) != r) continue; }
+        else if ((w & 31) != r && (w >> 5 & 31) != r && (w >> 10 & 31) != r && (w >> 16 & 31) != r) continue;
         PyObject *a = PyLong_FromUnsignedLongLong(offset + (unsigned long long)i);
         if (!a || PyList_Append(l, a)) Py_CLEAR(l);
         Py_XDECREF(a);
     }
     PyBuffer_Release(&b);
     return l;
+}
+
+// ---- Whole-module looks for dm/tools/nso_code.py, which has each of them in Python as well
+static int32_t branch(uint32_t w, int *is) {   // a direct branch's distance in words
+    const uint32_t t = w >> 24; *is = 1;
+    if ((t == 0x54 && !(w & 0x10)) || (t & 0x7E) == 0x34) return (int32_t)(w << 8) >> 13;   // b.cond, cbz / cbnz
+    if ((t & 0x7E) == 0x36) return (int32_t)(w << 13) >> 18;                                 // tbz / tbnz
+    if ((t & 0x7C) == 0x14) return (int32_t)(w << 6) >> 6;                                   // b, bl
+    *is = 0; return 0;
+}
+
+// (code, offset, starts, ends, outside): [(k, at, target)] of the direct branches into the ranges, which are given as sorted uint64s; outside: only those from outside the range they reach
+static PyObject *m_branches(PyObject *m, PyObject *args) {
+    (void)m;
+    Py_buffer b, s, e; unsigned long long offset; int outside;
+    if (!PyArg_ParseTuple(args, "y*Ky*y*p", &b, &offset, &s, &e, &outside)) return NULL;
+    PyObject *l = PyList_New(0); const uint64_t *lo = s.buf, *hi = e.buf; const size_t n = (size_t)s.len / 8;
+    for (Py_ssize_t i = 0; l && n && i + 4 <= b.len; i += 4) {
+        uint32_t w; int is; memcpy(&w, (const char *)b.buf + i, 4);
+        const int64_t d = branch(w, &is), at = (int64_t)offset + i, to = at + 4 * d;
+        if (!is || to < (int64_t)lo[0] || to >= (int64_t)hi[n - 1]) continue;
+        size_t x = 0, y = n;
+        while (y - x > 1) { const size_t z = (x + y) / 2; if ((int64_t)lo[z] <= to) x = z; else y = z; }
+        if (to >= (int64_t)hi[x] || (outside && at >= (int64_t)lo[x] && at < (int64_t)hi[x])) continue;
+        PyObject *t = Py_BuildValue("(nLL)", (Py_ssize_t)x, (long long)at, (long long)to);
+        if (!t || PyList_Append(l, t)) Py_CLEAR(l);
+        Py_XDECREF(t);
+    }
+    PyBuffer_Release(&b); PyBuffer_Release(&s); PyBuffer_Release(&e);
+    return l;
+}
+
+// (code, offset, pairs of uint32 mask and value): the addresses of the words that any of the pairs fits
+static PyObject *m_like(PyObject *m, PyObject *args) {
+    (void)m;
+    Py_buffer b, v; unsigned long long offset;
+    if (!PyArg_ParseTuple(args, "y*Ky*", &b, &offset, &v)) return NULL;
+    PyObject *l = PyList_New(0); const uint32_t *pair = v.buf; const size_t n = (size_t)v.len / 8; uint8_t tops[256] = {0};
+    for (unsigned t = 0; t < 256; t++) for (size_t k = 0; k < n; k++) tops[t] |= (t << 24 & pair[2 * k] & 0xFF000000) == (pair[2 * k + 1] & 0xFF000000);
+    for (Py_ssize_t i = 0; l && i + 4 <= b.len; i += 4) {
+        uint32_t w; size_t k = 0; memcpy(&w, (const char *)b.buf + i, 4);
+        if (!tops[w >> 24]) continue;
+        while (k < n && (w & pair[2 * k]) != pair[2 * k + 1]) k++;
+        if (k == n) continue;
+        PyObject *a = PyLong_FromUnsignedLongLong(offset + (unsigned long long)i);
+        if (!a || PyList_Append(l, a)) Py_CLEAR(l);
+        Py_XDECREF(a);
+    }
+    PyBuffer_Release(&b); PyBuffer_Release(&v);
+    return l;
+}
+
+// (code, near): the word numbers right after a ret, br or b that no conditional branch, and no b of up to near bytes, crosses (patch_nso.py, pieces)
+static PyObject *m_cuts(PyObject *m, PyObject *args) {
+    (void)m;
+    Py_buffer b; long long near;
+    if (!PyArg_ParseTuple(args, "y*L", &b, &near)) return NULL;
+    const Py_ssize_t n = b.len / 4; const char *p = b.buf;
+    int32_t *cross = PyMem_Calloc((size_t)n + 2, 4);
+    if (!cross) { PyBuffer_Release(&b); return PyErr_NoMemory(); }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        uint32_t w; int is; memcpy(&w, p + 4 * i, 4);
+        const int64_t d = branch(w, &is), to = i + d;
+        if (!is || ((w >> 24 & 0x7C) == 0x14 && (w >> 31 || 4 * (d < 0 ? -d : d) > near))) continue;
+        int64_t lo = to < i ? to : i, hi = to < i ? i : to;
+        if (lo < -1) lo = -1;
+        if (hi > n) hi = n;
+        if (lo > n) lo = n;
+        cross[lo + 1]++; cross[hi + 1]--;
+    }
+    PyObject *l = PyList_New(0); int64_t c = n ? cross[0] : 0;
+    for (Py_ssize_t k = 1; l && k < n; k++) {
+        uint32_t w; memcpy(&w, p + 4 * (k - 1), 4); c += cross[k];
+        if (c || ((w & 0xFFFFFC1F) != 0xD65F0000 && (w & 0xFFFFFC1F) != 0xD61F0000 && w >> 26 != 5)) continue;
+        PyObject *a = PyLong_FromSsize_t(k);
+        if (!a || PyList_Append(l, a)) Py_CLEAR(l);
+        Py_XDECREF(a);
+    }
+    PyMem_Free(cross); PyBuffer_Release(&b);
+    return l;
+}
+
+static int plain(uint32_t w) {   // decodes whatever its other bits are: b, bl, b.cond, cbz, tbz; adr, adrp; add, sub of a constant; ldr, str of x, w and b registers at a constant offset
+    const uint32_t t = w >> 24;
+    return (t & 0x7C) == 0x14 || (t & 0x7C) == 0x34 || (t == 0x54 && !(w & 0x10)) || (t & 0x1F) == 0x10 || ((t & 0x1F) == 0x11 && !(w & 0x800000)) || ((t == 0xF9 || t == 0xB9 || t == 0x39) && !(w & 0x800000));
+}
+// (the disassembler's handle, code, offset): how many words the library does not decode
+static PyObject *m_undecodable(PyObject *m, PyObject *args) {
+    (void)m;
+    Py_buffer b; unsigned long long csh, offset; Py_ssize_t bad = 0;
+    if (!PyArg_ParseTuple(args, "Ky*K", &csh, &b, &offset)) return NULL;
+    enum { KEPT = 1 << 16 };   // words already asked about, with the answer in a byte beside them
+    uint32_t *word = PyMem_Calloc(KEPT, 4); uint8_t *known = PyMem_Calloc(KEPT, 1);
+    if (word && known) for (Py_ssize_t i = 0; i + 4 <= b.len; i += 4) {
+        const uint8_t *p = (const uint8_t *)b.buf + i; uint32_t w; memcpy(&w, p, 4);
+        if (plain(w)) continue;
+        const uint32_t h = w * 2654435761u >> 16;
+        if (!known[h] || word[h] != w) {
+            insn_t *one = NULL; const size_t n = cs_disasm((size_t)csh, p, 4, offset + (unsigned long long)i, 1, &one);
+            if (n) cs_free(one, n);
+            word[h] = w; known[h] = n ? 1 : 2;
+        }
+        bad += known[h] == 2;
+    }
+    const int ok = word && known;
+    PyMem_Free(word); PyMem_Free(known); PyBuffer_Release(&b);
+    return ok ? PyLong_FromSsize_t(bad) : PyErr_NoMemory();
 }
 
 #define SPEC(var, label, type, ...) static PyType_Slot var##_slots[] = {__VA_ARGS__, {0, NULL}}; static PyType_Spec var = {label, sizeof(type), 0, Py_TPFLAGS_DEFAULT, var##_slots}
@@ -251,7 +360,8 @@ static PyObject *m_setup(PyObject *m, PyObject *args) {   // the addresses of cs
     Py_INCREF(e); Py_XDECREF(cs_error); cs_error = e;
     Py_RETURN_NONE;
 }
-static PyMethodDef methods[] = {{"disasm", m_disasm, METH_VARARGS, NULL}, {"with_register", m_with_register, METH_VARARGS, NULL}, {"layout", m_layout, METH_NOARGS, NULL}, {"setup", m_setup, METH_VARARGS, NULL}, {0}};
+static PyMethodDef methods[] = {{"disasm", m_disasm, METH_VARARGS, NULL}, {"with_register", m_with_register, METH_VARARGS, NULL}, {"like", m_like, METH_VARARGS, NULL}, {"branches", m_branches, METH_VARARGS, NULL}, {"cuts", m_cuts, METH_VARARGS, NULL},
+                                {"undecodable", m_undecodable, METH_VARARGS, NULL}, {"layout", m_layout, METH_NOARGS, NULL}, {"setup", m_setup, METH_VARARGS, NULL}, {0}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, "nxcs", NULL, -1, methods, NULL, NULL, NULL, NULL};
 
 PyMODINIT_FUNC PyInit_nxcs(void) {

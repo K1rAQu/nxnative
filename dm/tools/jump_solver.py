@@ -43,6 +43,7 @@ ENUM = 1 << 12              # a root range this small is enumerated exactly
 WIDEN = 6                   # visits of an entry point before growing ranges and constant sets widen to unknown
 OUTER = 16                  # rounds of table edges before giving up
 STEPS = 3_000_000           # instructions interpreted per round before giving up
+APART = 2048                # a stretch of more instructions than this is analysed only where its dispatches are (Region)
 CALLEE_INSNS = 512          # decoded instruction cap per summarized callee
 CALLEE_STEPS = 4096         # abstract step cap per summarized callee
 CALLEE_DEPTH = 3            # nested direct-call depth cap inside callee summaries
@@ -328,6 +329,7 @@ TRAPS = ('brk', 'udf', 'hlt', 'eret', 'drps', 'eretaa', 'eretab')
 RETS = ('ret', 'retaa', 'retab')                               # with pointer authentication (the Switch 2 SDK's sdk module: retab)
 BLRS = ('blr', 'blraa', 'blrab', 'blraaz', 'blrabz')
 BRS = ('braa', 'brab', 'braaz', 'brabz')
+ENDS = frozenset(('b', 'br') + RETS + BRS + TRAPS)               # nothing falls through these
 CONDS = ('eq', 'ne', 'hs', 'cs', 'lo', 'cc', 'mi', 'pl', 'vs', 'vc', 'hi', 'ls', 'ge', 'lt', 'gt', 'le', 'al', 'nv')
 TABLE_LOADS = {'ldrsw': (4, True), 'ldrb': (1, False), 'ldrsb': (1, True), 'ldrh': (2, False), 'ldrsh': (2, True)}
 FMT = {(4, True): '<i', (1, False): '<B', (1, True): '<b', (2, False): '<H', (2, True): '<h'}
@@ -423,8 +425,11 @@ class Ins:
     __slots__ = ('p', 'address', 'mnemonic', 'op_str', 'operands', 'update_flags', 'writeback', '_writes', '_reads', '_control')
     def __init__(self, p):
         self.p, self.address, self.mnemonic, self.op_str = p, p.address, p.mnemonic, p.op_str
-        self.operands, self.update_flags, self.writeback = p.operands, p.update_flags, p.writeback
         self._writes = self._reads = self._control = None
+    def __getattr__(self, name):   # read at the first use and kept: of a long stretch only a few instructions are ever interpreted
+        if name not in ('operands', 'update_flags', 'writeback'): raise AttributeError(name)
+        v = getattr(self.p, name); setattr(self, name, v)
+        return v
     def reg_name(self, r): return self.p.reg_name(r)
     def _access(self):
         if self._writes is None:
@@ -1016,8 +1021,51 @@ class CalleeAnalyzer:
         return True
 
 
+class Region:
+    """The part of a long stretch of text (a piece of one without unwind entries holds hundreds of functions) that the state at a table's dispatch can depend on. The stretch falls into groups
+    of blocks that nothing joins: neither falling through, nor a direct branch, nor a landing pad and the calls it catches. Control passes from one group to another only through a table.
+    Taken are the groups with a br x18, and every group a table turns out to land in (add). A dispatch outside them that lands in them would be one of the same function that the
+    function's start reaches, by way of tables outside them alone; the groups then do not hold that start, and code in them stays unreached. Where some does, the groups of every other
+    dispatch (a br and an indexed table load) are taken too (widen). Hogwarts Legacy 1.0.5 main has 82 MB of such text: the 256 KB around one table took minutes, its own group is a
+    function of a thousand instructions"""
+    def __init__(self, insl, at, landing):
+        self.of, parent, cut, before = [], [], True, None   # of: the block of each instruction, blocks being what falls through
+        for p in insl:
+            if cut or before is None or p.address != before + 4: parent.append(len(parent))
+            self.of.append(len(parent) - 1); before = p.address
+            cut = p.mnemonic in ENDS
+        def find(x):
+            while parent[x] != x: parent[x] = parent[parent[x]]; x = parent[x]
+            return x
+        for k, p in enumerate(insl):
+            if p.mnemonic in ('b', 'cbz', 'cbnz', 'tbz', 'tbnz') or p.mnemonic.startswith('b.'):
+                to = at.get(p.operands[-1].imm)
+                if to is not None: parent[find(self.of[k])] = find(self.of[to])
+        for pad, ranges in (landing or {}).items():
+            if pad in at:
+                for lo, hi in ranges:
+                    for a in range(lo & ~3, hi, 4):
+                        if a in at: parent[find(self.of[at[a]])] = find(self.of[at[pad]])
+        self.of = [find(b) for b in self.of]
+        jumps = {self.of[k] for k, p in enumerate(insl) if p.mnemonic == 'br'}
+        loads = {self.of[k] for k, p in enumerate(insl) if p.mnemonic in TABLE_LOADS and p.op_str.count(',') >= 2 and '#' not in p.op_str.split(',')[2]}
+        self.groups = {self.of[k] for k, p in enumerate(insl) if p.mnemonic == 'br' and p.op_str == 'x18'}
+        self.others = jumps & loads
+    def __contains__(self, k): return self.of[k] in self.groups
+    def add(self, ks):
+        """Takes the groups of the instructions ks as well; whether there was a new one"""
+        n = len(self.groups); self.groups.update(self.of[k] for k in ks)
+        return len(self.groups) > n
+    def widen(self, insl, reached):
+        """Takes the other dispatches' groups when code of these is unreached; whether that took any"""
+        if self.others <= self.groups or all(k in reached or k not in self or p.mnemonic == 'nop' or p.mnemonic in TRAPS for k, p in enumerate(insl)): return False
+        self.groups |= self.others
+        return True
+
+
 class Function:
-    def __init__(self, insl, img, code_ok, consts, callees=None):
+    def __init__(self, insl, img, code_ok, consts, callees=None, region=None):
+        self.region = region
         self.insl, self.img, self.code_ok, self.consts = insl, img, code_ok, consts
         self.callees = callees
         self.at = {p.address: k for k, p in enumerate(insl)}
@@ -1570,18 +1618,21 @@ class Function:
         70 MB without unwind entries). A case block of a table not yet proved follows a b too, but without padding"""
         out = set()
         for k, p in enumerate(self.insl):
-            if k in self.reached or k == 0 or p.mnemonic in ('nop', 'udf'): continue
+            if k in self.reached or k == 0 or self.region and k not in self.region or p.mnemonic in ('nop', 'udf'): continue
             j = k - 1
             while j >= 0 and self.insl[j].mnemonic == 'udf' and self.insl[j + 1].address == self.insl[j].address + 4: j -= 1
             padded = j < k - 1 or self.insl[k - 1].address + 4 != p.address
             if padded and (j < 0 or j in self.noret or self.insl[j].mnemonic in ('b', 'br') + RETS + BRS + TRAPS or self.insl[j].address + 4 != self.insl[j + 1].address): out.add(k)
+            elif padded and self.region and j not in self.region and self.insl[j].mnemonic == 'bl' and self.callees is not None and self.callees.noreturn(self.insl[j].operands[0].imm):
+                self.before.add(j)   # whether this call is reached, and so ends its function, only its own group tells
         return out
 
     def solve(self, entries, outside, fixed=None, landing=None, unwound=True):
         """fixed: {br address: targets} every round starts from (the other reading's tables); landing: {landing pad: [call ranges]};
         unwound: False for text without unwind entries, whose unreached function starts are entries too (starts)"""
         insl = self.insl
-        self.landing = {self.at[a]: r for a, r in (landing or {}).items() if a in self.at}
+        inside = (lambda k: True) if self.region is None else self.region.__contains__
+        pads = {self.at[a]: r for a, r in (landing or {}).items() if a in self.at}
         direct = {self.at[p.operands[-1].imm] for p in insl if (p.mnemonic in ('b', 'cbz', 'cbnz', 'tbz', 'tbnz') or p.mnemonic.startswith('b.')) and p.operands[-1].imm in self.at}
         # Entries with every register unknown: the start, the entries named, and the targets of calls inside the range (a piece of text with no unwind entries holds
         # many functions, entered by bl from one another: DRAGON QUEST XI S main, 70 MB of it)
@@ -1589,14 +1640,22 @@ class Function:
         seeds = {0} | calls | {self.at[a] for a in set(entries) | set(outside) if a in self.at}
         edges = {self.at[a]: sorted(ts) for a, ts in (fixed or {}).items() if a in self.at}
         self.edges = {}
-        for _ in range(OUTER):
-            self.leaders = direct | seeds | set(self.landing) | {self.at[t] for ts in edges.values() for t in ts if t in self.at}
-            states, loads = self.run(seeds, edges)
+        landed = lambda: [self.at[t] for ts in edges.values() for t in ts if t in self.at]
+        if self.region: self.region.add([*edges, *landed()])
+        rounds = 0
+        while rounds < OUTER:
+            rounds += 1; self.before = set()
+            self.landing = {k: r for k, r in pads.items() if inside(k)}
+            self.leaders = direct | seeds | set(self.landing) | set(landed())
+            states, loads = self.run([k for k in seeds if inside(k)], edges)
             found, failed, spread = self.read(states, loads)
             new = dict(edges)
             for a, ts in list(found.items()) + list(spread.items()): new[self.at[a]] = sorted(set(new.get(self.at[a], ())) | set(ts))
+            if self.region and self.region.add([self.at[t] for ts in new.values() for t in ts if t in self.at]): edges = new; rounds -= 1; continue   # as many rounds as without a region
             if new == edges:
                 more = set() if unwound else self.starts() - seeds
+                if self.region and self.region.add(self.before): rounds -= 1; continue
+                if self.region and not more and self.region.widen(insl, self.reached): rounds -= 1; continue
                 if not more: self.edges = {insl[k].address: ts for k, ts in edges.items()}; return found, failed
                 seeds |= more; continue
             edges = new   # edges only grow, so the rounds end; a table read with more edges than it needs stays sound
@@ -1671,12 +1730,13 @@ def solve(insl, img, code_ok, entries=(), outside=(), landing=None, unwound=True
     x18 = {p.address for p in insl if p.mnemonic == 'br' and p.op_str == 'x18'}
     if callees is None: callees = CalleeAnalyzer(img, code_ok)
     edges: dict = {}
+    region = Region(insl, {p.address: k for k, p in enumerate(insl)}, landing) if x18 and len(insl) > APART else None
     for _ in range(OUTER):   # each reading starts from every edge either has found: the guards' tables reach case blocks the constants rule out, and back
         try:
-            full = Function(insl, img, code_ok, True, callees); found, failed = full.solve(entries, outside, edges, landing, unwound)
+            full = Function(insl, img, code_ok, True, callees, region); found, failed = full.solve(entries, outside, edges, landing, unwound)
             used = dict(edges)
             for a, ts in full.edges.items(): used[a] = sorted(set(used.get(a, ())) | set(ts))
-            guard = Function(insl, img, code_ok, False, callees); guarded, _ = guard.solve(entries, outside, used, landing, unwound)
+            guard = Function(insl, img, code_ok, False, callees, region); guarded, _ = guard.solve(entries, outside, used, landing, unwound)
         except Unsupported as e: return {}, {p.address: str(e) for p in insl if p.mnemonic == 'br'}
         new = dict(used)
         for a, ts in guarded.items(): new[a] = sorted(set(new.get(a, ())) | set(ts))   # the guards add the tables they prove, at the size the guards allow

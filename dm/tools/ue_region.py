@@ -16,6 +16,7 @@ str x8 of the default with x1 set from the same constant, reached only when the 
 the rewriter then makes that mov x1, x8, so the request takes the gate's size); str x1 of the 16 GB default, reached only when the variable is 0 (DRAGON QUEST XI S, 4.18). OCTOPATH TRAVELER (4.18 without virtual address memory) has the same code; its nninitStartup never reaches it.
 Usage on its own: ue_region.py <module>... (what the chain finds in each)"""
 import bisect, re, struct, sys, os
+from nso_code import words_with_top
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
 
 OPTIONS = (b'SwitchVirtualAddressSpaceSize', b'SageVirtualAddressSpaceSize', b'Switch2VirtualAddressSpaceSize')
@@ -136,9 +137,8 @@ def find(img, text_end, ro_off, data_off):
     # Function starts: the targets of every bl and the defined symbols. A function here runs from its start to the next one (many have no FDE: DRAGON QUEST VII Reimagined's
     # nninitStartup is not among the 32,152 functions its FDEs describe)
     starts = {o for o, n in syms.values() if n and o < text_end}
-    for m in re.finditer(rb'[\x94-\x97]', img[:text_end]):
-        a = m.start() - 3
-        if a % 4 == 0 and word(a) >> 26 == 0x25: starts.add(target(a))
+    words = memoryview(bytes(img[:text_end & ~3])).cast('I')
+    starts.update(a + (((words[a >> 2] & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4 for a in words_with_top(img, 0, text_end & ~3, range(0x94, 0x98)))
     starts = sorted(starts)
     end = lambda a: starts[bisect.bisect_right(starts, a)] if bisect.bisect_right(starts, a) < len(starts) else text_end
     # nninitStartup is a b to the engine's function (Unreal Engine 4.26 to 5.6; through a linker range-extension thunk in >128 MB binaries such as Stellar Blade) or calls it first (DRAGON QUEST XI S, 4.18); that function may itself call a reservation helper (The Elder Scrolls IV: Oblivion Remastered, UE 5)

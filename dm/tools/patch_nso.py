@@ -17,7 +17,7 @@
 #   Registered observation gates (OBS of the patch files, restricted by build ID): one instruction at the entry is replaced with "enter the host observation callback → execute the original instruction → jump back", so diagnostics modify zero code at runtime; listed in <name>.obs.tsv
 # The key page only stores "actual key number × 8" at the end of the data segment, and patch code fetches thread slots indirectly through the key page: the loader may use any key number.
 # Output: <name>.patched.bin (key page and patch area appended after the image at PATCH_OFF; when that would start beyond 112 MB the patch area sits before the base, see FAR; a text longer than a B reaches adds a second one after the image, see TWO), <name>.fixups.tsv (layout and key page index header), <name>.gates.tsv, <name>.sites.tsv, <name>.cuts.tsv, <name>.obs.tsv, <name>.changed.tsv (the text words whose instructions no longer run as the file has them)
-import struct, re, sys, os, glob, shlex, types, importlib.util, multiprocessing, signal
+import struct, re, sys, os, functools, glob, shlex, types, importlib.util, multiprocessing, signal
 from itertools import combinations
 import capstone
 if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_ARCH_ARM64, ARM64_OP_*), which Capstone 6 renamed: see "Capstone API version" in docs/reference/rewriter.md
@@ -975,6 +975,7 @@ if EXEFS_DATA_RANGES:   # inline data a baked ExeFS mod keeps between functions 
         if DATA_BLOCKS and s_ <= DATA_BLOCKS[-1][1]: DATA_BLOCKS[-1][1] = max(DATA_BLOCKS[-1][1], e_)
         else: DATA_BLOCKS.append([s_, e_])
     DATA_BLOCKS = [tuple(r) for r in DATA_BLOCKS]
+if 'loader_census' in sys.modules: sys.modules['loader_census']._got = (None, None)   # the finders are done: it holds a copy of the module
 CODE_RANGES = list(zip([0] + [e for _, e in DATA_BLOCKS], [s for s, _ in DATA_BLOCKS] + [TEXT_END]))
 
 # ---- Hops: branches beyond a b's reach (GAP above) ----
@@ -1021,13 +1022,9 @@ def exclusive_order_sites(img, ranges):
     ordering only removes outcomes, and an atomic increment cost the same with stlxr as with stxr there. Nintendo's own SDK atomics already use the ordered forms"""
     out = []
     for s, e in ranges:
-        for m in re.finditer(rb'[\x08\x48\x88\xC8]', img[s:e]):   # the top byte of every form: size << 6 | 0x08
-            o = s + m.start() - 3
-            if o & 3 or o < s: continue
-            w = struct.unpack_from('<I', img, o)[0]
-            if (w & 0x3FFFFC00 == 0x085F7C00 or w & 0xBFFF8000 == 0x887F0000           # ldxr* (Rs and Rt2 all ones), ldxp (Rs all ones)
-                    or w & 0x3FE0FC00 == 0x08007C00 or w & 0xBFE08000 == 0x88200000):   # stxr* (Rt2 all ones), stxp
-                out.append(o)
+        for o in sorted(o for mask, value in ((0x3FFFFC00, 0x085F7C00), (0xBFFF8000, 0x887F0000),    # ldxr* (Rs and Rt2 all ones), ldxp (Rs all ones)
+                                              (0x3FE0FC00, 0x08007C00), (0xBFE08000, 0x88200000))    # stxr* (Rt2 all ones), stxp
+                        for o in nso_code.words_like(img, s, e, mask, value)): out.append(o)
     return out
 ORDERED = set(exclusive_order_sites(IMG, CODE_RANGES))   # changed_runs leaves these out: a cheat that writes over one runs its own instruction, which no site depends on
 for o in ORDERED:
@@ -1045,9 +1042,8 @@ def exclusive_swap_spill_sites(img, ranges):
     Candidates whose interior words (+4, +8, +12) are targeted by a direct branch in ranges are left alone."""
     cands = []
     for s, e in ranges:
-        for m in re.finditer(rb'[\x08\x48\x88\xC8]', img[s:e]):
-            o = s + m.start() - 3
-            if o & 3 or o < s or o + 16 > e: continue
+        for o in nso_code.words_like(img, s, e, 0x3FFFFC00, 0x085FFC00):
+            if o + 16 > e: continue
             w0, w1, w2, w3 = struct.unpack_from('<4I', img, o)
             if w0 & 0x3FFFFC00 != 0x085FFC00: continue                                     # ldaxr[b|h] Rt, [Rn]
             sz, rn, rt = w0 >> 30 & 3, w0 >> 5 & 31, w0 & 31
@@ -1064,16 +1060,7 @@ def exclusive_swap_spill_sites(img, ranges):
             cands.append((o, swpal, w1, 0x2A1F03E0 | ws))                                  # mov Ws, wzr
     if not cands: return []
     mids = {o + k for o, _, _, _ in cands for k in (4, 8, 12)}
-    hit = set()
-    for s, e in ranges:
-        for at in range(s, e, 4):
-            w = struct.unpack_from('<I', img, at)[0]; t = w >> 24
-            if t == 0x54 and not w & 0x10 or t & 0x7E == 0x34: d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
-            elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
-            elif t & 0x7C == 0x14: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
-            else: continue
-            dest = at + 4 * d
-            if dest in mids: hit.add(dest)
+    hit = {to for s, e in ranges for _, _, to in nso_code.branches_into(img, s, e, [(a, a + 4) for a in sorted(mids)], False)}
     return [c for c in cands if not any(c[0] + k in hit for k in (4, 8, 12))]
 for o, swpal, st, clr in exclusive_swap_spill_sites(IMG, CODE_RANGES):
     struct.pack_into('<4I', IMG, o, swpal, st, clr, 0xD503201F)   # swpal[b|h]; <spill>; mov Ws, wzr; nop
@@ -1210,7 +1197,10 @@ kinds = {}
 # Spin wait candidates (see "Spin waits" below): backward direct branches (b, b.cond, cbz / cbnz, tbz / tbnz) at most SPIN_WIN bytes back, by target
 SPIN_WIN, SPIN_TOPS = 512, {0x16, 0x17, 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7}
 spin_cand = {}
-for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):
+# The words the kinds below are about: branches that go back at most SPIN_WIN bytes (b.cond and cbz / cbnz, tbz / tbnz, b), the svcs, the system registers, sub sp, sp, xN and the x18 sites
+SCAN_FOR = [*((0xFFFFF000, t << 24 | 0xFFF000) for t in (0x54, 0x34, 0x35, 0xB4, 0xB5)), *((0xFF07F000, t << 24 | 0x07F000) for t in (0x36, 0x37, 0xB6, 0xB7)), (0xFFFFFF80, 0x17FFFF80),
+            (0xFFE0001F, 0xD4000001), *((0xFFFFFFE0, v) for v in (0xD53BD040, 0xD51BD040, 0xD53BD060, 0xD53BE020, 0xD53BE040, 0xD53B0020)), (0xFFE0FFFF, 0xCB2063FF)]
+for o in sorted({o for s, e in CODE_RANGES for o in nso_code.words_like_any(IMG, s, e, SCAN_FOR)} | {o for o in x18 if any(s <= o < e for s, e in CODE_RANGES)}):
     w = struct.unpack_from('<I', IMG, o)[0]
     if w >> 24 in SPIN_TOPS:
         t = w >> 24
@@ -1379,26 +1369,28 @@ def disasm_fn(fa, fb):
 # 21,385 cut points in that 82 MB and pieces of up to 6.5 MB (about 4 GB while disassembled); with 64 KB, 185,228 points and none over PIECE
 BIG_FN, PIECE, PIECE_B = 0x40000, 0x40000, 0x10000
 def pieces(fa, fb):
-    """[(start, end)] covering [fa, fb), and the far b / bl in it as [(site, target)]"""
-    from array import array
-    n = (fb - fa) // 4
-    w = memoryview(bytes(IMG[fa:fa + 4 * n])).cast('I')
-    cross = array('i', bytes(4 * (n + 2))); far = []
-    for i in range(n):
-        x = w[i]; t = x >> 24
-        if t == 0x54 and not x & 0x10 or t & 0x7E == 0x34: d = (x >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1   # b.cond, cbz / cbnz
-        elif t & 0x7E == 0x36: d = (x >> 5) & 0x3FFF; d -= (d & 0x2000) << 1                                  # tbz / tbnz
-        elif t & 0x7C == 0x14:                                                                                # b, bl
-            d = x & 0x3FFFFFF; d -= (d & 0x2000000) << 1
-            if t & 0x80 or 4 * abs(d) > PIECE_B: far.append((fa + 4 * i, fa + 4 * (i + d))); continue
-        else: continue
-        lo, hi = max(min(i, i + d), -1), min(max(i, i + d), n)   # the branch crosses the cut before instruction k when lo < k <= hi
-        cross[lo + 1] += 1; cross[hi + 1] -= 1
-    cand, c = [], 0
-    for k in range(n):
-        c += cross[k]
-        x = w[k - 1] if k else 0
-        if k and not c and (x & 0xFFFFFC1F in (0xD65F0000, 0xD61F0000) or x >> 26 == 0x05): cand.append(k)   # after ret / br / b, nothing crossing
+    """[(start, end)] covering [fa, fb)"""
+    n = (fb - fa) // 4; code = bytes(IMG[fa:fa + 4 * n])
+    if nso_code.nxcs: cand = nso_code.nxcs.cuts(code, PIECE_B)
+    else:
+        from array import array
+        w = memoryview(code).cast('I')
+        cross = array('i', bytes(4 * (n + 2)))
+        for i in range(n):
+            x = w[i]; t = x >> 24
+            if t == 0x54 and not x & 0x10 or t & 0x7E == 0x34: d = (x >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1   # b.cond, cbz / cbnz
+            elif t & 0x7E == 0x36: d = (x >> 5) & 0x3FFF; d -= (d & 0x2000) << 1                                  # tbz / tbnz
+            elif t & 0x7C == 0x14:                                                                                # b, bl
+                d = x & 0x3FFFFFF; d -= (d & 0x2000000) << 1
+                if t & 0x80 or 4 * abs(d) > PIECE_B: continue
+            else: continue
+            lo, hi = max(min(i, i + d), -1), min(max(i, i + d), n)   # the branch crosses the cut before instruction k when lo < k <= hi
+            cross[lo + 1] += 1; cross[hi + 1] -= 1
+        cand, c = [], 0
+        for k in range(n):
+            c += cross[k]
+            x = w[k - 1] if k else 0
+            if k and not c and (x & 0xFFFFFC1F in (0xD65F0000, 0xD61F0000) or x >> 26 == 0x05): cand.append(k)   # after ret / br / b, nothing crossing
     cuts, s = [], 0
     while s + PIECE // 4 < n:
         j = bisect.bisect_right(cand, s + PIECE // 4) - 1
@@ -1406,14 +1398,14 @@ def pieces(fa, fb):
         if j >= len(cand): break
         s = cand[j]; cuts.append(s)
     b = [0] + cuts + [n]
-    return [(fa + 4 * p, fa + 4 * q) for p, q in zip(b, b[1:])], far
+    return [(fa + 4 * p, fa + 4 * q) for p, q in zip(b, b[1:])]
 funcs = sorted({func_of(a) for a, (k, _) in kinds.items() if k == 'x18'})
 far_into, rmid_all, newly_accepted, split_mid = [], set(), set(), set()
 if any(fb - fa > BIG_FN for fa, fb in funcs):
     sites18 = sorted(a for a, (k, _) in kinds.items() if k == 'x18'); split = []
     for fa, fb in funcs:
         if fb - fa <= BIG_FN: split.append((fa, fb)); continue
-        ps, far = pieces(fa, fb); far_into += far
+        ps = pieces(fa, fb); far_into.append((fa, fb))
         split += [(p, q) for p, q in ps if bisect.bisect_left(sites18, p) < bisect.bisect_left(sites18, q)]   # the pieces that hold x18 sites
         print(f'function {fa:#x}..{fb:#x} ({(fb - fa) / 2**20:.2f} MB, no unwind entries) analysed in {len(ps)} pieces')
     funcs = split
@@ -1423,39 +1415,10 @@ if any(fb - fa > BIG_FN for fa, fb in funcs):
 import jump_solver
 def branch_entries(ranges):
     """Direct branches (b, bl, b.cond, cbz / cbnz, tbz / tbnz) from anywhere in the module's code into each range from outside it: {range: {target}}. A data word that
-    decodes as a branch only adds an entry, which makes a proof stricter. Only the words whose top byte is a branch's are decoded (found with bytes.translate and re, in
-    C): b / bl in the whole text, the conditional branches, which reach 1 MB, only near the ranges (2.9 s for the 130 MB text of Sonic Superstars' main)"""
+    decodes as a branch only adds an entry, which makes a proof stricter"""
     out = {r: set() for r in ranges}
-    if not ranges: return out
-    lo_ = [a for a, _ in ranges]
-    def marks(tops):
-        b = bytearray(256)
-        for t in tops: b[t] = 1
-        return bytes(b)
-    far, near = marks([*range(0x14, 0x18), *range(0x94, 0x98)]), marks([0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7])
-    def scan(start, end, mark):
-        n = (end - start) // 4
-        if n <= 0: return
-        data = bytes(IMG[start:start + 4 * n]); words = memoryview(data).cast('I')
-        for m_ in re.finditer(b'\x01', data[3::4].translate(mark)):
-            i = m_.start(); w = words[i]; t = w >> 24
-            if t == 0x54 or t & 0x7E == 0x34:
-                if t == 0x54 and w & 0x10: continue
-                d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
-            elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
-            else: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
-            at = start + 4 * i; dest = at + 4 * d
-            k = bisect.bisect_right(lo_, dest) - 1
-            if k >= 0 and dest < ranges[k][1] and not ranges[k][0] <= at < ranges[k][1]: out[ranges[k]].add(dest)
-    windows = []
-    for a, b in ranges:   # merged windows a conditional branch can reach the ranges from
-        a, b = max(0, a - (1 << 20)) & ~3, b + (1 << 20)
-        if windows and a <= windows[-1][1]: windows[-1][1] = max(windows[-1][1], b)
-        else: windows.append([a, b])
     for start, end in CODE_RANGES:
-        scan(start, end, far)
-        for a, b in windows:
-            if max(start, a) < min(end, b): scan(max(start, a), min(end, b), near)
+        for k, _, dest in nso_code.branches_into(IMG, start, end, ranges, True): out[ranges[k]].add(dest)
     return out
 def code_ok(a): return any(s_ <= a < e_ for s_, e_ in CODE_RANGES)
 solved, entries_in, pad_starts, pads_at = {}, {}, [], {}
@@ -1484,7 +1447,26 @@ def half_pads(fa, fb, insl, at, base):
     return max(t - base for t in tgt) // 4 + 1
 selects = {}
 function_ends = dict(nso_code.fde_ranges(IMG))
+# Only a function with a br x18, a csel of x18 (one its FDE describes) or an exclusive load that can begin a window (find_windows, split_window: an x18 word among the 17 from the load on, or
+# among the 17 from where a b or b.eq of the first 16 leads) is taken apart; in any other nothing below finds anything. Hogwarts Legacy 1.0.5 main: 76,232 plain sites
+x18_sorted = sorted(x18)
+def x18_from(a): return bisect.bisect_left(x18_sorted, a) < bisect.bisect_left(x18_sorted, a + 4 * 17)
+def may_begin_window(load):
+    if x18_from(load): return True
+    for a in range(load + 4, min(load + 4 * 16, TEXT_END & ~3), 4):
+        w = struct.unpack_from('<I', IMG, a)[0]
+        if w >> 26 == 0x05: to = a + (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
+        elif w & 0xFF00001F == 0x54000000: to = a + (((w >> 5 & 0x7FFFF) ^ 0x40000) - 0x40000) * 4
+        else: continue
+        if x18_from(to): return True
+    return False
+def named_apart(a):
+    w = struct.unpack_from('<I', IMG, a)[0]
+    return w == 0xD61F0240 or w & 0x7FE00C00 == 0x1A800000 and func_of(a)[0] in function_ends
+apart = sorted([a for a, (k, _) in kinds.items() if k == 'x18' and named_apart(a)]
+               + [o for s, e in CODE_RANGES for o in nso_code.words_like(IMG, s, e, 0x3FC00000, 0x08400000) if may_begin_window(o)])
 for fa, fb in funcs:
+    if bisect.bisect_left(apart, fa) == bisect.bisect_left(apart, fb): continue
     insl = disasm_fn(fa, fb)
     by_address = None
     ws, sps = find_windows(insl)
@@ -1530,7 +1512,7 @@ for fa, fb in funcs:
     # No jump may land in the middle of a window, except a retry block's branch onto the window's store-exclusive (retry_block), which gets a copy of its own
     inwin = {x.address for wseg in ws for x in wseg}; heads = {wseg[0].address for wseg in ws}
     rmid = set()
-    for k, x in enumerate(insl):
+    for k, x in enumerate(insl if ws else ()):
         if x.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or x.mnemonic.startswith('b.'):
             t = x.operands[-1].imm
             if t in inwin and t not in heads:
@@ -1548,7 +1530,7 @@ for fa, fb in funcs:
                         assert dest not in inwin or dest in heads or dest in tail_addrs, f'retry copy branches into window {y.address:x}'
                 retries.append([(rb[0], x.address + 4), (rb[1], wseg[-1].address + 4)])
                 done |= {y.address for y in rb[0]}; rmid |= {y.address for y in rb[0][1:]}
-    for x in insl:
+    for x in insl if rmid else ():
         if x.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or x.mnemonic.startswith('b.'):
             assert x.operands[-1].imm not in rmid, f'branch into retry block {x.address:x}'
     for a_, tgt in tabjumps.items():
@@ -1556,7 +1538,10 @@ for fa, fb in funcs:
     rmid_all |= rmid
 if far_into:   # functions analysed in pieces (pieces above): their far b / bl, and every jump table's targets (a cut may follow a br x18), may not land inside a window or a retry block
     win_mid = {x.address for wseg in windows for x in wseg[1:]} | split_mid
-    for at, to in far_into: assert to not in win_mid and to not in rmid_all, f'far branch into a window or retry block {at:x}'
+    for fa, fb in far_into:
+        for _, at, to in nso_code.branches_into(IMG, fa, fb, [(a, a + 4) for a in sorted(win_mid | rmid_all)], False):
+            t = IMG[at + 3] & 0xFC
+            assert t != 0x94 and (t != 0x14 or abs(to - at) <= PIECE_B), f'far branch into a window or retry block {at:x}'
     for at, tgt in tabjumps.items(): assert not any(t in win_mid or t in rmid_all for t in tgt), f'jump table target into a window or retry block {at:x}'
 elif split_mid:
     for at, tgt in tabjumps.items(): assert not any(t in split_mid for t in tgt), f'jump table target into window {at:x}'
@@ -1587,14 +1572,8 @@ for (fa, fb), ts in outside.items():
         if at in tabjumps: assert set(found.get(at) or ()) == set(tabjumps[at]), f'jump table {at:x}: an entry from another function is not proved'
 if new_mid:
     for start, end in CODE_RANGES:
-        for at in range(start, end - 3, 4):
-            w = struct.unpack_from('<I', IMG, at)[0]; t = w >> 24
-            if t == 0x54 and not w & 0x10 or t & 0x7E == 0x34: d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
-            elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
-            elif t & 0x7C == 0x14: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
-            else: continue
-            dest = at + 4 * d
-            if dest in new_mid: assert func_of(at) == func_of(dest), f'branch into window from another function {at:x}'
+        for _, at, dest in nso_code.branches_into(IMG, start, end, [(a, a + 4) for a in sorted(new_mid)], False):
+            assert func_of(at) == func_of(dest), f'branch into window from another function {at:x}'
 
 if GAP:
     _holes = hop_holes()
@@ -1963,6 +1942,7 @@ spin_dec = {}
 def spin_ins(a):
     if a not in spin_dec: spin_dec[a] = next(md.disasm(bytes(IMG[a:a + 4]), a), None)
     return spin_dec[a]
+@functools.cache   # the names are a few hundred
 def spin_norm(n):
     n = {'fp': 'x29', 'lr': 'x30', 'wsp': 'sp'}.get(n, n)
     if n in ('wzr', 'xzr'): return None
@@ -1970,6 +1950,11 @@ def spin_norm(n):
     if m: return 'x' + m.group(1)
     m = re.fullmatch(r'[bhsdqv](\d+)', n)
     return 'v' + m.group(1) if m else n
+spin_rw_of = {}   # {instruction word: spin_rw's answer}: the registers do not depend on the address, and the code is not changed while regions are looked for
+def spin_rw_at(ins):
+    w = struct.unpack_from('<I', IMG, ins.address)[0]
+    if w not in spin_rw_of: spin_rw_of[w] = spin_rw(ins)
+    return spin_rw_of[w]
 def spin_rw(ins):
     """(registers read, registers written), w / x and the vector views merged. Capstone's own lists are not enough: it lists a compare's first operand as written and the flags
     as read by cbz / tbz, and leaves out the destination of adds (sdk+0x31033c in Paper Mario: The Thousand-Year Door, adds w9,w9,#8; b.ne: a counted loop). So every register
@@ -2073,6 +2058,10 @@ spin_touched = set(kinds) | done | {o for off, oid, ow, why in obs for o in (off
 # post-index loads: a seqlock read in SDK 15's nn::time (sdk+0x3d3270) moves a base it sets again on each pass
 SPIN_STOP = ((0xFC000000, 0x94000000), (0xFE000000, 0xD6000000), (0xFF000000, 0xD4000000), (0x3FC00000, 0x39000000), (0x3FC00000, 0x3D000000), (0x3FC00000, 0x3D800000),
              (0x3FE00000, 0x38000000), (0x3FE00C00, 0x38200800), (0x3FE00000, 0x3C000000), (0x3FE00000, 0x3C800000), (0x3A400000, 0x28000000), (0x3F200C00, 0x38200000))
+# The same for every value of the bits the masks look at (31-21, 11 and 10), so that a word costs one look
+SPIN_STOPS = bytes(any(w & m == v for m, v in SPIN_STOP) and not (w & 0xBFC00000 in (0xB9000000, 0x39000000, 0x79000000) or w & 0xBFE00C00 in (0xB8000000, 0x38000000, 0x78000000))
+                   for k in range(1 << 13) for w in ((k >> 2) << 21 | (k & 3) << 10,))
+assert all(m & 0x001FF3FF == 0 for m, _ in SPIN_STOP)
 def spin_quick(T, hi):
     """a back-edge to T can be reached from T without passing a word of SPIN_STOP (only such heads get the full check, which decodes)"""
     seen, todo = set(), [T]
@@ -2083,12 +2072,15 @@ def spin_quick(T, hi):
         if 0x14 <= t <= 0x17: succ = (a + (((w & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4,)
         elif t == 0x54 or t & 0x7E == 0x34: succ = (a + ((((w >> 5) & 0x7FFFF) ^ 0x40000) - 0x40000) * 4, a + 4)
         elif t & 0x7E == 0x36: succ = (a + ((((w >> 5) & 0x3FFF) ^ 0x2000) - 0x2000) * 4, a + 4)
-        elif any(w & m == v for m, v in SPIN_STOP) and not (w & 0xBFC00000 in (0xB9000000, 0x39000000, 0x79000000) or w & 0xBFE00C00 in (0xB8000000, 0x38000000, 0x78000000)): continue   # str / strb / strh (immediate, unscaled) may store the same on every pass
+        elif SPIN_STOPS[w >> 21 << 2 | w >> 10 & 3]: continue   # str / strb / strh (immediate, unscaled) may store the same on every pass
         else: succ = (a + 4,)
         if T in succ: return True
         todo.extend(succ)
     return False
 class SpinNo(Exception): pass
+spin_data = [s for s, _ in DATA_BLOCKS]
+assert all(a[0] < a[1] <= b[0] < b[1] for a, b in zip(DATA_BLOCKS, DATA_BLOCKS[1:]))
+spin_met_store = False   # whether the last spin_region1 took a store for a part of the region
 def spin_region(T, bes):
     """the spin wait region with head T (bes: the backward branches to T found by the scan) → dict, or None. A store whose value or address a pass changes is no part of a region:
     the paths through it are dropped and the region is found again without them (a poll that takes its item once the wait is over stores the new cursor there). When the paths
@@ -2096,7 +2088,8 @@ def spin_region(T, bes):
     A lock sequence at T is one node of a poll that it heads (its own branches back to T stay inside it); when there is no such poll, T is the head of the sequence's own retry
     loop (a lock's wait for its holder, ld(a)xr; cbnz <the load>), found as plain instructions as before the lock rules"""
     hi = max(bes)
-    if any(s < hi + 4 and T < e for s, e in DATA_BLOCKS) or not spin_quick(T, hi): return None
+    i = bisect.bisect_left(spin_data, hi + 4)   # the data blocks are in order and apart, so the last one that begins before the end of the loop is the one that can reach into it
+    if i and T < DATA_BLOCKS[i - 1][1] or not spin_quick(T, hi): return None
     try:
         lk = spin_lock(T)
         for head in (True, False) if lk and lk[0] in ('acq', 'rel') else (True,):
@@ -2105,14 +2098,15 @@ def spin_region(T, bes):
                 g = spin_region1(T, bes, ban, True, head)
                 if not isinstance(g, set): break
                 ban |= g
-            old = spin_region1(T, bes, set(), False, head)   # the region without stores, which the search took before: the wider one only when it covers its back-edges
+            old = spin_region1(T, bes, set(), False, head) if ban or spin_met_store else g   # no store met: the same search again. the region without stores, which the search took before: the wider one only when it covers its back-edges
             g = g if isinstance(g, dict) and (not old or old['valid'] <= g['valid']) else old
             if g: break
         return g
     finally:
         spin_dec.clear()
 def spin_region1(T, bes, ban, stores, head):
-    hi = max(bes)
+    global spin_met_store
+    hi = max(bes); spin_met_store = False
     nodes, back, bad, inner = {}, set(), set(), set()
     todo = [T]
     while todo:
@@ -2127,6 +2121,7 @@ def spin_region1(T, bes, ban, stores, head):
         elif lk:
             n = {'kind': lk[0], 'base': lk[1], 'k': {'acq': 1, 'rel': -1, 'tst': 0}[lk[0]], 'ins': lk[2], 'pre': lk[3], 'uses': lk[5], 'defs': lk[6], 'succ': [a + 4 * lk[4]]}
         elif stores and (st := spin_store(x := spin_ins(a))):
+            spin_met_store = True
             n = {'kind': 'stc', 'st': st, 'ins': [x], 'uses': {st[1]} | ({st[0]} - {None}), 'defs': set(), 'succ': [a + 4]}
         else:
             x = spin_ins(a); k = spin_kind(x)
@@ -2146,15 +2141,18 @@ def spin_region1(T, bes, ban, stores, head):
             elif T < s <= hi: todo.append(s)
     if not back or inner & set(nodes) or any(s in inner for n in nodes.values() for s in n['succ']): return None
     def prune(ends):
-        keep, more = set(ends), True
-        while more:
-            more = False
-            for a, n in nodes.items():
-                if a not in keep and any(s in keep and s != T for s in n['succ']): keep.add(a); more = True
+        keep, todo = set(ends), list(ends)
+        while todo:
+            for a in before.get(todo.pop(), ()):
+                if a not in keep: keep.add(a); todo.append(a)
         return keep
+    before = {}   # {node: those it follows}, T left out
+    for a, n in nodes.items():
+        for s in n['succ']:
+            if s != T: before.setdefault(s, []).append(a)
     R = prune(back)
     for a in R:
-        if 'uses' not in nodes[a]: nodes[a]['uses'], nodes[a]['defs'] = spin_rw(nodes[a]['ins'][0])
+        if 'uses' not in nodes[a]: nodes[a]['uses'], nodes[a]['defs'] = spin_rw_at(nodes[a]['ins'][0])
     # every path from T to a back-edge: no inner cycle, and the exclusive adds on each address (a register between two writes to it) sum to 0
     bad_back, cnt = set(), [0, 0]
     def walk(a, onpath, ver, delta):
@@ -2249,6 +2247,7 @@ def find_spin_regions():
     """spin_region for every candidate head that has one, in address order. Each job takes every nth head, so the slow stretches
     of code are spread across the workers. A region holds capstone objects, which can't be sent back from a worker, so the workers
     only say which heads have one and the regions are built again here."""
+    if WORKERS < 2: return [g for T in spin_heads if (g := spin_region(T, spin_cand[T]))]
     step = min(8 * WORKERS, len(spin_heads))
     heads = []
     for found in in_parallel(spin_heads_with_region, [(first, step) for first in range(step)]):

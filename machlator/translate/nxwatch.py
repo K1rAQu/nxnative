@@ -4,14 +4,14 @@ import ctypes, sys, threading, time
 
 TOOL = 'patch_nso.py'
 # (name for the log, the text its first line begins with, share of the whole time). The window has the same steps in the same order (main.m rewriting_step)
-STEPS = (('engine patches', '', .15),
-         ('all instructions', '# ---- Linear scan to find all rewrite points', .20),
-         ('jump tables', 'import jump_solver', .20),
-         ('patching', 'def put_branch(at, to)', .03),
-         ('spin waits', '# ---- Spin waits (every module)', .40),
+STEPS = (('engine patches', '', .08),
+         ('all instructions', '# ---- Linear scan to find all rewrite points', .06),
+         ('jump tables', 'import jump_solver', .53),
+         ('patching', 'def put_branch(at, to)', .02),
+         ('spin waits', '# ---- Spin waits (every module)', .29),
          ('writing', "with open(os.path.join(outdir, 'build_src.sha256')", .02))
 # The loops with an address to go by: (step, the text the loop begins with, the global name that holds it)
-LOOPS = ((1, 'for o in (o for s, e in CODE_RANGES for o in range(s, e, 4)):', 'o'), (2, 'for fa, fb in funcs:\n    insl = disasm_fn(fa, fb)', 'fa'), (3, 'for a in sorted(kinds):\n    if a in done: continue\n    use_area(a)', 'a'))
+LOOPS = ((1, 'for o in sorted({o for s, e in CODE_RANGES for o in nso_code.words_like_any(', 'o'), (2, 'for fa, fb in funcs:\n    if bisect.bisect_left(apart, fa)', 'fa'), (3, 'for a in sorted(kinds):\n    if a in done: continue\n    use_area(a)', 'a'))
 
 
 def places(text):
@@ -83,6 +83,6 @@ class Watch:
         if step in self.loops and size:
             line, name = self.loops[step]
             if at >= line: part = names[name] / size
-        elif step == 4 and region and head is not None: part = (region[0] + head / size) / region[1]   # every step-th head at a time (spin_heads_with_region)
+        elif step == 4 and head is not None: part = (region[0] + head / size) / region[1] if region else head / size   # with several workers every step-th head at a time (spin_heads_with_region)
         elif step == 0: part = at / self.begin[1]
         return sum(s[2] for s in STEPS[:step]) + STEPS[step][2] * min(max(part, 0.0), 1.0)

@@ -5,7 +5,9 @@ patch_nso.py and insn_census.py import it. Usage on its own: nso_code.py <module
 A data block is a stretch of at least DATA_MIN bytes between FDE ranges in which more than a quarter of the words do not decode as instructions. Absolum's main
 (.NET NativeAOT on SDK 18) starts its text with 1.7 MB of data that no code references (no adrp, no relocation): 62% of its words do not decode, and 6,858 of the
 rest read as instructions that use x18, which a linear sweep would rewrite. Code without unwind information (zlib, libunwind's register restore) stays code: it decodes."""
-import struct
+import bisect, re, struct
+try: import nxcs   # machlator/translate/nxcs.c: the slowest looks in C
+except ImportError: nxcs = None
 
 DATA_MIN = 0x1000
 
@@ -153,6 +155,60 @@ def landing_pads(img):
     return out
 
 
+def words_with_top(img, start, end, tops):
+    """The offsets in [start, end) (both multiples of 4) of the words whose top byte is one of tops, in order. bytes.translate and re do the looking, so a scan of a whole module for a few
+    kinds of instruction costs Python only the words it is about"""
+    if nxcs and end - start >= 4: yield from words_like_any(img, start, end, [(0xFF000000, t << 24) for t in tops]); return
+    mark = bytearray(256)
+    for t in tops: mark[t] = 1
+    for m in re.finditer(b'\x01', bytes(img[start + 3:end:4]).translate(bytes(mark))): yield start + 4 * m.start()
+
+
+_planes = (None, {})   # the last bytes object looked through, and its bytes 0–3 of every word: a finder asks about the same image several times
+def words_like(img, start, end, mask, value):
+    """The offsets in [start, end) (both multiples of 4) of the words w with w & mask == value, in order. Each byte the mask names is compared over the whole range by bytes.translate, the
+    answers are joined as one large number, and re finds the words in what is left, so Python sees only those"""
+    global _planes
+    if end - start < 4: return
+    if nxcs: yield from words_like_any(img, start, end, [(mask, value)]); return
+    planes = _planes[1] if type(img) is bytes and _planes[0] is img else {}
+    if type(img) is bytes: _planes = (img, planes)
+    both = None
+    for b in range(4):
+        m, v = mask >> 8 * b & 255, value >> 8 * b & 255
+        if not m: continue
+        if (start, end, b) not in planes: planes[start, end, b] = bytes(img[start + b:end - 3 + b:4])
+        hit = planes[start, end, b].translate(bytes(x & m == v for x in range(256)))
+        both = int.from_bytes(hit, 'little') & both if both is not None else int.from_bytes(hit, 'little')
+    if not both: return
+    for m in re.finditer(b'\x01', both.to_bytes((end - start) // 4, 'little')): yield start + 4 * m.start()
+
+
+def words_like_any(img, start, end, pairs):
+    """The offsets of the words w with w & mask == value for any (mask, value) of pairs, in order"""
+    if end - start < 4: return []
+    if nxcs:
+        with memoryview(img) as v, v[start:end] as part: return nxcs.like(part, start, struct.pack(f'<{2 * len(pairs)}I', *(x for p in pairs for x in p)))
+    return sorted({o for mask, value in pairs for o in words_like(img, start, end, mask, value)})
+
+
+def branches_into(img, start, end, ranges, outside):
+    """[(k, at, target)] of the direct branches (b, bl, b.cond, cbz / cbnz, tbz / tbnz) in [start, end) whose target lies in ranges[k]; ranges: sorted and apart. outside: without those
+    that stay inside the range they reach"""
+    if not ranges or end - start < 4: return []
+    if nxcs: return nxcs.branches(bytes(img[start:end]), start, struct.pack(f'<{len(ranges)}Q', *(a for a, _ in ranges)), struct.pack(f'<{len(ranges)}Q', *(b for _, b in ranges)), outside)
+    out, lo = [], [a for a, _ in ranges]
+    for at in words_with_top(img, start, end, (*range(0x14, 0x18), *range(0x94, 0x98), 0x54, 0x34, 0x35, 0xB4, 0xB5, 0x36, 0x37, 0xB6, 0xB7)):
+        w = struct.unpack_from('<I', img, at)[0]; t = w >> 24
+        if t == 0x54 and w & 0x10: continue
+        if t == 0x54 or t & 0x7E == 0x34: d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
+        elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
+        else: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
+        dest = at + 4 * d; k = bisect.bisect_right(lo, dest) - 1
+        if k >= 0 and dest < ranges[k][1] and not (outside and ranges[k][0] <= at < ranges[k][1]): out.append((k, at, dest))
+    return out
+
+
 def data_blocks(img, text_end, md):
     """Sorted [(start, end)] of the data blocks in text [0, text_end) (see the module docstring). md: a capstone AArch64 disassembler"""
     # An NRO's text includes its header: the build ID at +0x40 is arbitrary bytes, not instructions. FFX/X-2's magic_0898_2015.nro has a literal ldr x18 there.
@@ -168,7 +224,8 @@ def data_blocks(img, text_end, md):
     for s, e in gaps:
         s, e = (s + 3) & ~3, e & ~3
         if e - s < DATA_MIN: continue
-        undecodable = sum(1 for a in range(s, e, 4) if next(md.disasm_lite(bytes(img[a:a + 4]), a), None) is None)
+        if nxcs and getattr(md, 'nxcs', False): undecodable = nxcs.undecodable(md.csh.value, bytes(img[s:e]), s)
+        else: undecodable = sum(1 for a in range(s, e, 4) if next(md.disasm_lite(bytes(img[a:a + 4]), a), None) is None)
         if undecodable * 4 > (e - s) // 4: out.append((s, e))
     return out
 

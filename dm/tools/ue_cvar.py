@@ -9,6 +9,7 @@ OCTOPATH TRAVELER 0 (UE 5, a base constructor called between the address and the
 before the name (registered_at, base_of). A name registered at two objects gives none, with a [RED] reason.
 Usage on its own: ue_cvar.py <module>... (the objects of NAMES in each)"""
 import re, struct, sys, os
+from nso_code import words_like
 
 # The variables the host may write: the engine's frame limit, its present interval (rhi., or nvn. in the Switch RHI of UE 4.18), the texture streaming pool, and a game's own frame-limit
 # variable a profile names with ue_fps_cvar (SHIN MEGAMI TENSEI V: Vengeance's Project.FrameRateLimit, which its settings apply to t.MaxFPS). A name a profile names must be listed here
@@ -158,11 +159,7 @@ def find(img, text_end, ro_off, data_off, name):
             if s % z == 0:
                 # its references: add xD, xN, #lo (after an adrp xN of its page, at most 5 words before)
                 lo = s & 0xFFF
-                b1 = b''.join(re.escape(bytes([(lo & 0x3F) << 2 | r])) for r in range(4))   # imm bits 0-5 and the top two bits of Xn
-                pat_add = re.compile(rb'(?=[' + b1 + rb']' + re.escape(bytes([lo >> 6])) + rb'\x91)')   # a lookahead: an unaligned match must not hide an aligned one
-                for m in pat_add.finditer(img, 1, text_end):
-                    j = m.start() - 1
-                    if j % 4: continue
+                for j in words_like(img, 0, text_end & ~3, 0xFFFFFC00, 0x91000000 | lo << 10):
                     a = add_imm(word(j))
                     if not a or a[2] != lo: continue
                     if not any(is_adrp(word(i)) and word(i) & 31 == a[1] and adrp_page(word(i), i) == s & ~0xFFF for i in range(max(0, j - 20), j, 4)): continue

@@ -10,6 +10,8 @@ asks for interval 60 / target). Checked on 100 mains on the drives (2026-11-03):
 and The Thousand-Year Door (Intelligent Systems' older engine) among them.
 Usage on its own: fps_target.py <module>... (what it finds in each)"""
 import struct, sys, os
+import heapq
+from nso_code import words_like, words_with_top
 
 # A reader is the division of 60.0 by the field. Fortune's Weave has 59; a lone division of 60 by an int field (a rate in a menu, a timer) must not count as the game's step
 MIN_READERS = 8
@@ -79,7 +81,9 @@ def find(img, text_end, ro_off, data_off):
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     global_of = globals_of(img)
     readers, stores = {}, {}
-    for i in range(0, text_end, 4):
+    # Of the many str wK only those a few words after a movz wN, #30 or #60 can store one
+    near = sorted({i for v in (30, 60) for q in words_like(img, 0, text_end & ~3, 0xFFFFFFE0, 0x52800000 | v << 5) for i in range(q + 4, min(text_end & ~3, q + 32), 4)})
+    for i in heapq.merge(words_like(img, 0, text_end & ~3, 0xFFC00000, 0xBD400000), near):
         u = word(i)
         if (u & 0xFFC00000) == 0xBD400000:   # ldr sT, [xB, #F]
             t, b, f = u & 31, (u >> 5) & 31, ((u >> 10) & 0xFFF) * 4
@@ -776,7 +780,7 @@ def _sites(img, pattern, end):
 def _bl_targets(img, text_end):
     """Map branch target -> sorted list of direct bl sites in [0, text_end)."""
     out = {}
-    for at in range(0, text_end, 4):
+    for at in words_with_top(img, 0, text_end, range(0x94, 0x98)):
         w = struct.unpack_from('<I', img, at)[0]
         if w >> 26 == 0x25:
             imm = (w & 0x3ffffff) - ((w & 0x2000000) << 1)

@@ -131,7 +131,8 @@ static NxGame *inspect(NSString *app) {
     g.name = name.length ? name : tid;
     g.version = info[@"CFBundleShortVersionString"] ?: @"";
     g.chain = info[@"DMChain"];
-    g.onDevice = [info[@"NXOnDevice"] boolValue];
+    // Machlator reads only the strings of a property list, so NXOnDevice (a boolean) is not there: the launcher nxpack.py puts in tells it as well
+    g.onDevice = [info[@"NXOnDevice"] boolValue] || is_file(join(contents, @"MacOS/nxnative-game"));
     NSString *data = join(contents, @"PlugIns/GameData.bundle/Contents/Resources"), *old = join(contents, @"Resources");
     if (!is_dir(join(contents, @"Resources/dm"))) g.problem = tr(@"its translated code is missing", @"нет переписанного кода игры");
 
