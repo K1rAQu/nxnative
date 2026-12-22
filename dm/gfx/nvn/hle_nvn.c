@@ -203,6 +203,12 @@ __attribute__((weak)) int dm_sdk_nvn1_minor(void) { return -1; }
 __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
 __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
 static void nvn_api(int api[2]) {
+#ifdef DM_GAME_ALL   // one host for every game (hle_all_games.c): the profile's device_api, -1 without the key
+    if (dm_game_cur()->nvn_api_major >= 0) {
+        api[0] = dm_game_cur()->nvn_api_major; api[1] = dm_game_cur()->nvn_api_minor; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
+        return;
+    }
+#endif
 #ifdef DM_GAME_NVN_API_MAJOR
     api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
 #else

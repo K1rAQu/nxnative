@@ -159,6 +159,9 @@ def upscaler_keys(g):
 
 def header(g):
     """game_profile.h of a profile: one profile's constants, or with the key programs (a multi-program application packed as one game: Super Mario 3D All-Stars) a table of its programs' profiles"""
+    if g.get('all_games', ''):   # one host for every game (machlator/profile_table.py)
+        sys.path.insert(0, str(HERE.parent.parent / 'machlator')); import profile_table
+        return profile_table.header_all(sys.modules[__name__])
     return header_multi([(0, g)] + [(int(n), load(i)) for n, i in g.pairs('programs')]) if g.get('programs', '') else header_one(g)
 
 

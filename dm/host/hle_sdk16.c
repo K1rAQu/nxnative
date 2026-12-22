@@ -144,6 +144,12 @@ HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj", "shared font BFT
 static size_t font_skip(void) {
     static int skip = -1;
     if (skip < 0) {
+#ifdef DM_GAME_ALL   // one host for every game (hle_all_games.c): the profile's shared_font, -1 without the key
+        if (dm_game_cur()->shared_font_ttf >= 0) {
+            skip = dm_game_cur()->shared_font_ttf ? 8 : 0; LOG("shared font: %s (game profile shared_font)", skip ? "the TTF itself" : "BFTTF header + TTF");
+            return (size_t)skip;
+        }
+#endif
 #ifdef DM_GAME_SHARED_FONT_TTF
         skip = DM_GAME_SHARED_FONT_TTF ? 8 : 0; LOG("shared font: %s (game profile shared_font)", skip ? "the TTF itself" : "BFTTF header + TTF");
 #else
