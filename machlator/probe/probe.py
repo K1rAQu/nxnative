@@ -72,6 +72,13 @@ def lz4():
     if lz4.block.decompress(lz4.block.compress(data)) != data: raise ValueError('lz4 does not give the data back')
     return lz4.__version__
 
+@step('compiled module (zstd)')
+def zstd():
+    from compression import zstd   # Python 3.14: what a NUP's files are packed with (scripts/pack_nup.py)
+    data = bytes(range(256)) * 65536
+    if zstd.decompress(zstd.compress(data)) != data: raise ValueError('zstd does not give the data back')
+    return '.'.join(map(str, zstd.zstd_version_info))
+
 @step('disassembler (capstone)')
 def capstone():
     import capstone
@@ -108,6 +115,13 @@ def net_exception():
     got = LIBS['xlate'].nx_xlate_exception_test(20)
     if got != 42: raise ValueError(f'the answer is {got}')
     return 'thrown and caught'
+
+@step('.NET library: SHA-256 and AES')
+def net_crypto():
+    speed = ctypes.c_double()
+    got = LIBS['xlate'].nx_crypto_test(ctypes.byref(speed))
+    if got: raise ValueError(f'check {got} failed')
+    return f'right, {speed.value:.0f} MB/s'
 
 def translate(out, repeat=1):
     out.mkdir(exist_ok=True)

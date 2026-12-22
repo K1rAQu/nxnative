@@ -13,9 +13,9 @@ VERSION="${APP_VERSION:-0.1.0}"
 BUILD="${BUILD_NUMBER:-1}"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
-# Python for embedding: python-build-standalone, pinned by digest
-PY_TAG=20261215 PY_VERSION=3.13.18 PY=3.13
-PY_SHA=d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8
+# Python for embedding: python-build-standalone, pinned by digest (3.14 has zstd of its own, which a NUP needs)
+PY_TAG=20261215 PY_VERSION=3.14.11 PY=3.14
+PY_SHA=31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c
 
 rm -rf "$DIST"
 mkdir -p "$APP/Contents/MacOS" "$RES/lib" "$RES/shaders" "$RES/licenses"
