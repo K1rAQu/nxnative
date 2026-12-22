@@ -1,4 +1,4 @@
-# NxNative.app for Machlator (machlator/build_app.sh) as a disk image, kept with the run as an artifact. It holds the engine and the library window, no game files.
+# NxNative.app for Machlator (machlator/build_app.sh) as a disk image, kept with the run as an artifact. It holds the engine, the library window and the unpacking library, no game files and no keys.
 name: machlator
 
 on:
@@ -45,6 +45,13 @@ jobs:
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
       - name: Install the selected Xcode's Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain   # a separate component, not included in the xcode-27 image
+      - name: .NET SDK 10
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
+          bash "$RUNNER_TEMP/dotnet-install.sh" --version 10.0.405 --install-dir "$RUNNER_TEMP/dotnet"
+          echo "$RUNNER_TEMP/dotnet" >> "$GITHUB_PATH"
+          echo "DOTNET_ROOT=$RUNNER_TEMP/dotnet" >> "$GITHUB_ENV"
+          echo "DOTNET_CLI_TELEMETRY_OPTOUT=1" >> "$GITHUB_ENV"
       - name: Build the engine, the app and the disk image
         env:
           CCACHE: ccache
@@ -62,6 +69,14 @@ jobs:
           head -20 known.log unknown.log
           grep -q 'profile: 0100000000010000 (Super Mario Odyssey)' known.log
           grep -q 'no profile for title 0000000000000000' unknown.log
+      # The packages and keys of this test are made up by the test itself
+      - name: Try the unpacking library
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/python.tar.gz" "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"
+          echo "31560ea435133f1f81691492e56a84471e618ce242a835eb87e24c79c57c993c  $RUNNER_TEMP/python.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/python/bin/python3" -m pip install --quiet --disable-pip-version-check --only-binary :all: cryptography
+          "$RUNNER_TEMP/python/bin/python3" machlator/unpack/test_unpack.py machlator/dist/NxNative.app/Contents/Frameworks/libnxunpack.dylib
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NxNative-Machlator

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # NxNative.app for Machlator and its disk image: the library window (machlator/app/main.m) with one engine for every game inside.
 #   machlator/build_app.sh            builds the engine and the app into machlator/dist, and NxNative-Machlator.dmg beside it
-# Needs a Mac with the Xcode the project supports (README) and its Metal toolchain. CCACHE is passed on to the engine's make.
+# Needs a Mac with the Xcode the project supports (README) and its Metal toolchain, and the .NET SDK 10 (DOTNET_ROOT) for the unpacking library. CCACHE is passed on to the engine's make.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -16,8 +16,20 @@ CHAIN="$(sed -n 's/^#define DMSH_CHAIN "\([0-9a-f]*\)".*/\1/p' "$ROOT/dm/gfx/nvn
 [[ -n "$CHAIN" ]] || { echo "no shader chain in dmsh_chain.h" >&2; exit 1; }
 
 rm -rf "$DIST"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/engine" "$APP/Contents/Resources/licenses"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources/engine" "$APP/Contents/Resources/licenses"
 clang -O2 -Wall -fobjc-arc -arch arm64 -mmacosx-version-min=13.0 -framework Cocoa -o "$APP/Contents/MacOS/NxNative" "$HERE/app/main.m"
+# The unpacking library (machlator/unpack): .NET compiled to one native library, with an AES of its own in place of the system's
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+clang -O2 -Wall -arch arm64 -mmacosx-version-min=13.0 -c -o "$WORK/aes.o" "$HERE/unpack/aes.c"
+dotnet publish "$HERE/unpack/nxunpack.csproj" -c Release -r osx-arm64 -nologo -v quiet --artifacts-path "$WORK/artifacts" -o "$WORK/unpack" "-p:AesObject=$WORK/aes.o"
+UNPACK="$APP/Contents/Frameworks/libnxunpack.dylib"
+cp "$WORK/unpack/libnxunpack.dylib" "$UNPACK"
+strip -x "$UNPACK"
+if nm -u "$UNPACK" | grep CCCrypt; then echo "libnxunpack.dylib still asks the system for its AES" >&2; exit 1; fi
+cp "$HERE/unpack/LICENSES.txt" "$APP/Contents/Resources/licenses/unpack.txt"
+cp "$DOTNET_ROOT/LICENSE.txt" "$APP/Contents/Resources/licenses/dotnet.txt"
+cp "$DOTNET_ROOT/ThirdPartyNotices.txt" "$APP/Contents/Resources/licenses/dotnet-notices.txt"
 # Not Contents/MacOS/dmhost with a Contents/Resources/dm: that pair is how a packed game is recognised
 cp "$ROOT/dm/host/gen/machlator/dmhost" "$APP/Contents/Resources/engine/dmhost"
 strip -S "$APP/Contents/Resources/engine/dmhost"
@@ -62,8 +74,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 plutil -lint "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP/Contents/Resources/engine/dmhost"
+codesign --force --sign - "$UNPACK"
 codesign --force --sign - "$APP"
 codesign --verify --strict "$APP"
+"$APP/Contents/MacOS/NxNative" --check-library
 
 # HFS+ and zlib: what Machlator's installer has read the longest
 mkdir "$DIST/image"
@@ -71,4 +85,4 @@ cp -R "$APP" "$DIST/image/"
 hdiutil create -quiet -ov -fs HFS+ -format UDZO -volname NxNative -srcfolder "$DIST/image" "$DIST/NxNative-Machlator.dmg"
 hdiutil verify -quiet "$DIST/NxNative-Machlator.dmg"
 echo "engine: shader chain $CHAIN"
-ls -l "$DIST/NxNative-Machlator.dmg" "$APP/Contents/MacOS/NxNative" "$APP/Contents/Resources/engine/dmhost"
+ls -l "$DIST/NxNative-Machlator.dmg" "$UNPACK" "$APP/Contents/MacOS/NxNative" "$APP/Contents/Resources/engine/dmhost"

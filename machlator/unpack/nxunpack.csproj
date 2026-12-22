@@ -1,0 +1,27 @@
+<!-- libnxunpack.dylib: a player's NSP, NSZ, XCI and XCZ files unpacked inside the app's own process (machlator/build_app.sh). dm/tools/nx_extract's own project stays as it is. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libnxunpack</AssemblyName>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- No second thread for the collector, and below not 256 GB of reserved addresses: the library lives in another program's process -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="8589934592" />
+    <Compile Include="Unpack.cs" />
+    <Compile Include="../../dm/tools/nx_extract/Program.cs" Link="nx_extract/Program.cs" />
+    <!-- aes.c, compiled by build_app.sh: linked before the system's library, its AES is the one used -->
+    <NativeLibrary Include="$(AesObject)" Condition="'$(AesObject)' != ''" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="LibHac" Version="0.19.0" />
+    <PackageReference Include="ZstdSharp.Port" Version="0.8.6" />
+  </ItemGroup>
+</Project>
