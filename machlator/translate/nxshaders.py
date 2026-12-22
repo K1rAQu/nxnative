@@ -87,7 +87,7 @@ class Shaders:
         shutil.rmtree(own, ignore_errors=True); own.mkdir(parents=True)
         for n in ('game.tsv', 'bf_want.tsv', 'shader_facts_manual.tsv'):
             if (Path(profile) / n).is_file(): shutil.copyfile(Path(profile) / n, own / n)
-        for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv'): (own / n).touch()
+        for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv'): (own / n).write_bytes(b'')   # not touch(): it sets the time first and makes no file when a system without utimensat says that worked
         os.environ.update(DM_GAME=str(own), DMSH_SOURCE_ONLY='1', DMSH_TARGETS='mac', J='1', DMSH_PROCS='0', WORK=str(self.work))
         for n in ('IOSOUT', 'DMSH_CAS', 'DMSH_PREFILL', 'DMSH_PROGRESS', 'XLATE', 'SPIRV_CROSS'): os.environ.pop(n, None)
         for p in (TOOLS, ROOT / 'dm/tools', ROOT / 'dm/games'):
