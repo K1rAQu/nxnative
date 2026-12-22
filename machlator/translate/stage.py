@@ -18,7 +18,7 @@ SOURCES = (('dm/tools', ('*.py',)),
            ('dm/mac', ('min_os.mk',)),
            ('machlator/translate', ('nx*.py',)))
 # Of Python: the library without what an embedded one never opens
-PYTHON_OUT = ('idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'test', 'site-packages', 'config-*', 'pydoc_data', 'lib2to3', '__pycache__', 'turtle.py', '_tkinter*', '_test*', '_ctypes_test*', '_xxtestfuzz*', 'xxlimited*')
+PYTHON_OUT = ('idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'test', 'site-packages', 'config-*', 'pydoc_data', 'lib2to3', '__pycache__', 'turtle.py', '_tkinter*', 'readline.*', '_curses*', '_dbm*', '_scproxy*', '_test*', '_ctypes_test*', '_xxtestfuzz*', 'xxlimited*')
 
 
 def sources(dst):

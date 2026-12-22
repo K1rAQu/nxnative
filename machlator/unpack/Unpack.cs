@@ -256,7 +256,7 @@ static class Unpack
 
             began = true; File.WriteAllText(marker, "state=unpacking\n");
             Remove(Path.Combine(dst, "extract")); Remove(Path.Combine(dst, "aoc")); Remove(Path.Combine(dst, "translate"));
-            foreach (string app in Directory.GetDirectories(dst, "*.app*")) Remove(app);   // made of the files before these (machlator/translate/nxpack.py)
+            foreach (string old_app in Directory.GetDirectories(dst, "*.app*")) Remove(old_app);   // made of the files before these (machlator/translate/nxpack.py)
             Directory.CreateDirectory(ex);
             var (name, display, _) = About(g, ks, ex);
             Log($"{app:x16} {name} {display}, base v{g.Base.Version}, update {(g.Update == null ? "none" : "v" + g.Update.Version)}, {g.Dlc.Count} DLC");
