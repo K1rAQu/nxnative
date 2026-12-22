@@ -1158,6 +1158,8 @@ R18 = re.compile(r'\b[xw]18\b')
 def x18_words(lo, hi):
     """offsets in [lo, hi) of the instructions whose operands name x18 / w18 (as has18). Decoded 16 KB at a time without details, going on after a word capstone cannot decode:
     a third of the time of decoding one word at a time with details (Paper Mario: The Thousand-Year Door main, 437 sites in 300,000 words either way)"""
+    if hasattr(md_lite, 'with_register'):   # machlator/translate/nxcapstone.py: only the words with 18 in the place of a register are decoded
+        return {a for a in md_lite.with_register(IMG[lo:hi], lo, 18) for _, _, _, op in md_lite.disasm_lite(bytes(IMG[a:a + 4]), a) if R18.search(op)}
     out, a = set(), lo
     while a < hi:
         end = min(hi, a + 0x4000); last = a - 4

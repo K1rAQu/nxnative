@@ -17,7 +17,7 @@ def prepare(text, address):
     """text: lines of the game's folder (<title ID>_build), the launcher's file and the language wanted; address: the progress → (code, text)"""
     import nxcode, nxpack
     p = Progress.from_address(address) if address else Progress()
-    def say(stage, detail, done, total):
+    def say(stage, detail, done, total):   # detail while the code is rewritten: the step (nxwatch.STEPS) and the module
         if p.cancel: raise Stopped()
         p.detail = detail.encode()[:255]; p.done, p.total, p.stage = done, total, stage
     began = time.monotonic()
@@ -34,7 +34,7 @@ def prepare(text, address):
         g = nxcode.profile(info['title'])
         row = nxcode.version_row(g, extract / 'ExeFS')
         print(f'[translate] {info["title"]} {info.get("display")}: ' + (f'the profile\'s version {row}' if row else 'a version nxnative was not tried with'), file=sys.stderr, flush=True)
-        mods = nxcode.rewrite(info['title'], extract / 'ExeFS', romfs, dlc, code, work, lambda m, done, total: say(S_CODE, m, done, total))
+        mods = nxcode.rewrite(info['title'], extract / 'ExeFS', romfs, dlc, code, work, lambda m, done, total, step=0: say(S_CODE, f'{step} {m}', done, total))
         print(f'[translate] {" ".join(mods)} rewritten in {time.monotonic() - began:.0f} s', file=sys.stderr, flush=True)
         say(S_PACK, '', 0, 1)
         nxpack.write_marker(build, dict(info, state='unpacked'))   # an app made before gives its files to the new one: until that is whole there is none

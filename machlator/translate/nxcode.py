@@ -5,6 +5,7 @@ and answers what it would ask of the system: a pool of workers (its jobs run in 
 """
 import contextlib, gc, io, multiprocessing, os, runpy, signal, sys, threading, traceback
 from pathlib import Path
+import nxcapstone, nxwatch
 
 ROOT = Path(os.environ.get('NX_SOURCES') or Path(__file__).resolve().parents[2])   # the repository, or its copy in the app
 EXTS = ('patched.bin', 'fixups.tsv', 'gates.tsv', 'cuts.tsv', 'obs.tsv', 'changed.tsv')   # what every rewritten module has (build_ipa_from_nsp.py missing_rewrite_outputs)
@@ -44,8 +45,8 @@ class Lines(io.TextIOBase):
         if not self.f.closed: self.f.flush()
 
 
-def run_tool(script, args, log, env=None):
-    """script (a path in the repository) with the arguments args, its output in the file log. Refused with its last lines when it fails"""
+def run_tool(script, args, log, env=None, tell=None):
+    """script (a path in the repository) with the arguments args, its output in the file log. Refused with its last lines when it fails. tell: nxwatch.Watch's, for patch_nso.py"""
     path = ROOT / script
     folders = [str(path.parent), str(ROOT / 'dm/tools'), str(ROOT / 'dm/games'), str(ROOT / 'dm/gfx/tools')]
     Path(log).parent.mkdir(parents=True, exist_ok=True)
@@ -53,17 +54,19 @@ def run_tool(script, args, log, env=None):
         if [os.path.basename(a) for a in argv[1:2]] != [path.name]: raise OSError(f'{argv}: this device starts no other programs')
         raise StartOver(dict(environ))
     with _running, open(log, 'w', encoding='utf-8') as f:
-        out = Lines(f)
+        out, err = Lines(f), sys.stderr
         saved = dict(os.environ), sys.argv, sys.path[:], os.execve, signal.signal, multiprocessing.Pool
         os.environ.update({k: str(v) for k, v in (env or {}).items()}, DM_REWRITE_J='1')
         os.execve, multiprocessing.Pool = restart, HerePool
         signal.signal = lambda *_: signal.SIG_DFL   # only the main thread may set one, and nothing here sends a signal
         sys.path[:0] = folders
         try:
+            with contextlib.redirect_stderr(out): nxcapstone.install()
             for _ in range(3):
                 sys.argv = [str(path), *map(str, args)]
                 try:
-                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out): runpy.run_path(str(path), run_name='__main__')
+                    with nxwatch.Watch(path, tell, err) if tell else contextlib.nullcontext(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                        runpy.run_path(str(path), run_name='__main__')
                     return
                 except StartOver as again: os.environ.clear(); os.environ.update(again.env)
             raise Refused(f'{path.name} starts over without an end')
@@ -105,7 +108,7 @@ def version_row(g, exefs):
     return next((v for v, b in g.builds().items() if b.get('main') == main), None)
 
 
-def rewrite(title, exefs, romfs, dlc, out, work, say=lambda text, done, total: None):
+def rewrite(title, exefs, romfs, dlc, out, work, say=lambda text, done, total, step=0: None):
     """The modules in the folder exefs, and those the game loads itself from its files, rewritten into the folder out. romfs: its image; dlc: the add-on images → the module names main loads with"""
     g, exefs, out, work = profile(title), Path(exefs), Path(out), Path(work)
     if not aarch64(exefs / 'main.npdm'): raise Refused('a 32-bit game: only 64-bit ones are translated on the device so far')
@@ -128,12 +131,12 @@ def rewrite(title, exefs, romfs, dlc, out, work, say=lambda text, done, total: N
         rows = (nros / 'nro.tsv').read_text(encoding='utf-8')
         src |= {n: nros / f'{n}.nro' for n in (ln.split('\t')[0] for ln in rows.splitlines() if ln and not ln.startswith(('#', 'refused\t')))}
         (out / 'nro.tsv').write_text(rows, encoding='utf-8')
-    total = sum(p.stat().st_size for p in src.values()); done = 0
+    total = sum(p.stat().st_size for p in src.values()); done = 0   # say: bytes of the modules, counted on within one by the share of its time
     for m, p in src.items():
         say(m, done, total)
         if not all((out / f'{m}.{e}').is_file() for e in EXTS):
             part = work / 'part'
-            run_tool('dm/tools/patch_nso.py', [p, part, m], work / f'rewrite_{m}.log', env)
+            run_tool('dm/tools/patch_nso.py', [p, part, m], work / f'rewrite_{m}.log', env, lambda step, share: say(m, done + int(share * p.stat().st_size), total, step))
             lack = [e for e in EXTS if not (part / f'{m}.{e}').is_file()]
             if lack: raise Refused(f'{m}: the rewriter wrote no {", ".join(lack)}')
             for f in part.glob(f'{m}.*'): os.replace(f, out / f.name)

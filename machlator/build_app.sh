@@ -41,6 +41,9 @@ tar -xzf "$WORK/python.tar.gz" -C "$WORK"
 "$WORK/python/bin/python3" -m pip install --quiet --disable-pip-version-check --only-binary :all: --no-deps --no-compile --target "$WORK/packages" capstone==5.0.9 lz4==4.4.5
 TRANSLATE="$APP/Contents/Resources/translate"
 "$WORK/python/bin/python3" "$HERE/translate/stage.py" "$TRANSLATE" "$WORK/python" "$WORK/packages"
+# Capstone's instructions made in C: its own Python binding took four fifths of the rewriter's time
+clang -O2 -Wall -Wextra -Wno-missing-field-initializers -arch arm64 -mmacosx-version-min=13.0 -bundle -undefined dynamic_lookup -I "$WORK/python/include/python$PY" -o "$TRANSLATE/python/packages/nxcs.abi3.so" "$HERE/translate/nxcs.c"
+PYTHONPATH="$TRANSLATE/python/packages:$TRANSLATE/src/machlator/translate" "$WORK/python/bin/python3" -B -c 'import nxcapstone as n, capstone as c; assert n.install(); m = c.Cs(c.CS_ARCH_ARM64, c.CS_MODE_ARM); m.detail = True; i = next(m.disasm(bytes.fromhex("20040091"), 0)); assert (i.mnemonic, i.operands[2].imm) == ("add", 1), i'
 LIBPY="$TRANSLATE/python/lib/libpython$PY.dylib"
 chmod u+w "$LIBPY"
 install_name_tool -id "@loader_path/../Resources/translate/python/lib/libpython$PY.dylib" "$LIBPY" 2>/dev/null

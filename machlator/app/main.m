@@ -283,6 +283,14 @@ static BOOL start_job(NxJob *job) {
     return !err;
 }
 
+// What the rewriter does now (machlator/translate/nxwatch.py STEPS): "<step from 0> <module>"
+static NSString *rewriting_step(const char *detail) {
+    NSArray<NSString *> *steps = @[tr(@"looking for the engine's places", @"ищу места движка"), tr(@"reading all instructions", @"читаю все инструкции"),
+                                   tr(@"jump tables", @"таблицы переходов"), tr(@"patching", @"вношу правки"), tr(@"waiting loops", @"циклы ожидания"), tr(@"writing", @"записываю")];
+    const int n = atoi(detail);
+    return [NSString stringWithFormat:tr(@"step %d of %d: %@", @"этап %d из %d: %@"), n + 1, (int)steps.count, n >= 0 && n < (int)steps.count ? steps[(NSUInteger)n] : @"?"];
+}
+
 // The library's result codes in words; text: what it said itself
 static NSString *failure_text(int code, NSString *text) {
     switch (code) {
@@ -689,11 +697,12 @@ static NSString *failure_text(int code, NSString *text) {
         case 3: what = tr(@"The game's code", @"Код игры"); break;
         case 4: what = tr(@"The game's files", @"Файлы игры"); break;
         case 5: what = @"DLC"; break;
-        case 10: {   // one module after another: the first is most of it, so the time shows that it goes on
+        case 10: {   // detail: the step's number and the module
             const int s = (int)-self.since.timeIntervalSinceNow;
-            self.status.stringValue = [NSString stringWithFormat:tr(@"Rewriting the code: %s, %@ of %@ done, %d:%02d", @"Переписываю код: %s, готово %@ из %@, прошло %d:%02d"),
-                                       g_progress.detail, size_text(done), size_text(total), s / 60, s % 60];
-            self.bar.doubleValue = total > 0 ? 100.0 * (double)done / (double)total : 0;
+            const double part = total > 0 ? 100.0 * (double)done / (double)total : 0;
+            self.status.stringValue = [NSString stringWithFormat:tr(@"Rewriting the code: %.0f%%, %@, %d:%02d", @"Переписываю код: %.0f%%, %@, прошло %d:%02d"),
+                                       part, rewriting_step(g_progress.detail), s / 60, s % 60];
+            self.bar.doubleValue = part;
             return;
         }
         case 11: what = tr(@"Putting the game together", @"Собираю игру"); break;
