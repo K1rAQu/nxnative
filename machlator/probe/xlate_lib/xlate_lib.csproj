@@ -1,0 +1,33 @@
+<!-- libdmsh_xlate.dylib: dm/gfx/tools/dmsh_xlate as a NativeAOT library (machlator/probe/build_probe.sh). The translator's own project stays as it is: its digest is part of the shader chain's version. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <AssemblyName>libdmsh_xlate</AssemblyName>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <PublishAot>true</PublishAot>
+    <NativeLib>Shared</NativeLib>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- No second thread for the collector, and below not 256 GB of reserved addresses: the library lives in another program's process -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <Repo>$(MSBuildThisFileDirectory)../../../</Repo>
+    <RyuSrc>$(Repo)dm/third_party/ryujinx</RyuSrc>
+    <XlateSourceSha Condition="'$(XlateSourceSha)' == ''">unknown</XlateSourceSha>
+  </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="8589934592" />
+    <Compile Include="$(Repo)dm/gfx/tools/dmsh_xlate/Program.cs" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Graphics.Shader/Ryujinx.Graphics.Shader.csproj" />
+    <ProjectReference Include="$(RyuSrc)/src/Ryujinx.Common/Ryujinx.Common.csproj" />
+  </ItemGroup>
+  <Target Name="WriteXlateSourceSha" BeforeTargets="CoreCompile">
+    <PropertyGroup>
+      <_XlateSourceShaFile>$(IntermediateOutputPath)XlateSourceSha.g.cs</_XlateSourceShaFile>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(_XlateSourceShaFile)" Lines="static partial class SwshXlate { const string SourceSha = &quot;$(XlateSourceSha)&quot;%3B }" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(_XlateSourceShaFile)" />
+    </ItemGroup>
+  </Target>
+</Project>
