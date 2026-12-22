@@ -17,8 +17,9 @@
     <RuntimeHostConfigurationOption Include="System.GC.RegionRange" Value="8589934592" />
     <Compile Include="Unpack.cs" />
     <Compile Include="../../dm/tools/nx_extract/Program.cs" Link="nx_extract/Program.cs" />
-    <!-- aes.c, compiled by build_app.sh: linked before the system's library, its AES is the one used -->
+    <!-- aes.c and nocancel.c, compiled by build_app.sh: linked before the system's library, their functions are the ones used -->
     <NativeLibrary Include="$(AesObject)" Condition="'$(AesObject)' != ''" />
+    <NativeLibrary Include="$(NocancelObject)" Condition="'$(NocancelObject)' != ''" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="LibHac" Version="0.19.0" />
