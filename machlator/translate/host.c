@@ -43,7 +43,7 @@ extern void PyEval_RestoreThread(PyThreadState *);
 #endif
 
 enum { WORKERS = 4 };
-typedef struct call { int kind; const char *s[6]; void *progress; char *out; int size, result, done; struct call *next; } call_t;   // kind 1: prepare, 2: a shader
+typedef struct call { int kind; const char *s[6]; void *progress; char *out; int size, result, done; struct call *next; } call_t;   // kind 1: prepare, 2: a shader, 3: a game's settings
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wake = PTHREAD_COND_INITIALIZER, g_done = PTHREAD_COND_INITIALIZER;
 static call_t *g_calls;   // not taken yet, the oldest first
@@ -100,9 +100,9 @@ static PyObject *string(const char *s) { return PyUnicode_DecodeUTF8(s ? s : "",
 static void serve(call_t *c, PyObject *module, int worker) {
     c->result = -1;
     if (!module) { text_out(c, "Python does not start"); return; }
-    PyObject *f = PyObject_GetAttrString(module, c->kind == 1 ? "prepare" : "shader"), *args = PyTuple_New(c->kind == 1 ? 2 : 7), *r = NULL;
+    PyObject *f = PyObject_GetAttrString(module, c->kind == 1 ? "prepare" : c->kind == 3 ? "settings" : "shader"), *args = PyTuple_New(c->kind == 2 ? 7 : 2), *r = NULL;
     if (f && args) {
-        if (c->kind == 1) {
+        if (c->kind != 2) {
             PyTuple_SetItem(args, 0, string(c->s[0]));
             PyTuple_SetItem(args, 1, PyLong_FromUnsignedLongLong((unsigned long long)(uintptr_t)c->progress));
         } else {
@@ -113,7 +113,7 @@ static void serve(call_t *c, PyObject *module, int worker) {
         r = PyObject_CallObject(f, args);
     }
     if (!r) { PyErr_Print(); text_out(c, "the translator stopped"); }
-    else if (c->kind == 1) {
+    else if (c->kind != 2) {
         PyObject *code = PyTuple_GetItem(r, 0), *text = PyTuple_GetItem(r, 1);   // borrowed
         const char *s = text ? PyUnicode_AsUTF8AndSize(text, NULL) : NULL;
         if (code && s) { c->result = (int)PyLong_AsLong(code); text_out(c, s); } else PyErr_Print();
@@ -192,6 +192,12 @@ static int hand_over(call_t *c) {
 // The unpacking library's signature (main.m nxu_call). args: the game's folder, the launcher's file and the language, a line each
 EXPORT int nxt_prepare(const char *args, char *out, int size, void *progress) {
     call_t c = {.kind = 1, .s = {args}, .progress = progress, .out = out, .size = size};
+    return hand_over(&c);
+}
+
+// The same signature. args: the game's app and the language of the texts (ru or en), a line each; out: a line for each setting (nxsettings.py)
+EXPORT int nxt_settings(const char *args, char *out, int size, void *progress) {
+    call_t c = {.kind = 3, .s = {args}, .progress = progress, .out = out, .size = size};
     return hand_over(&c);
 }
 

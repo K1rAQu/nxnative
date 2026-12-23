@@ -1,4 +1,4 @@
-"""What host.c calls: prepare (an unpacked game made ready to start, in NxNative's own process) and shader (one shader, in the engine's)."""
+"""What host.c calls: prepare (an unpacked game made ready to start) and settings (what a game can be set to) in NxNative's own process, and shader (one shader) in the engine's."""
 import ctypes, os, shutil, sys, time, traceback
 from pathlib import Path
 
@@ -49,6 +49,18 @@ def prepare(text, address):
         return (FULL, '') if e.errno == 28 else (FAILED, f'{e.strerror or e} {e.filename or ""}'.strip())
     except MemoryError: return FAILED, 'not enough memory'
     except BaseException as e:   # a SystemExit too: nothing here may end the app
+        traceback.print_exc()
+        return FAILED, f'{type(e).__name__}: {e}'
+
+
+def settings(text, address):
+    """text: lines of the game's app and the language of the texts → (code, nxsettings.rows' lines)"""
+    try:
+        import nxsettings
+        app, language = text.split('\n')[:2]
+        return DONE, nxsettings.rows(app, language)
+    except ValueError as e: return FAILED, str(e)
+    except BaseException as e:
         traceback.print_exc()
         return FAILED, f'{type(e).__name__}: {e}'
 

@@ -10,6 +10,8 @@ It has no SwiftUI and starts no other programs beside itself, because Machlator 
   the shader translator and spirv-cross as libraries (`lib/`), all in one process, because Machlator starts no second one.
   - `nxt_prepare` (the window): `dm/tools/patch_nso.py` rewrites the game's code (`nxcode.py`), and its files become `<title ID>_build/<name>.app` (`nxpack.py`), laid out as `dm/mac/pack_app.py` does. The files are moved, not copied.
     Capstone's Python binding took most of the time of a decoded instruction, so `nxcs.c` (put in place by `nxcapstone.py`) makes the same objects in C; without it the binding is used as it is. It also makes the searches over the whole text (words of a pattern, branches into a range, cut points, undecodable words) that `dm/tools/nso_code.py` otherwise makes in Python. `nxwatch.py` watches the rewriter from another thread for the window's progress and its Stop button; `stage.py` refuses a rewriter whose steps it no longer finds.
+  - `nxt_settings` (the window's Settings): the rows of `dm/games/settings.tsv` a game has (`nxsettings.py`), from its `dm/launcher.json` or, for a game made on the device, from its own modules. Rows that do nothing under
+    Machlator are left out, each with its reason (`HIDDEN`). `test_settings.py` checks the list of every profile.
   - `nx_live_translate` (the engine, `DM_NVN_RUNTIME_LIBRARY`, `dm/gfx/nvn/nvn_live.inc`): one shader when the game first asks for it (`nxshaders.py`), kept in the game's temp folder for later starts.
   - `launcher.c`: such a game's program. It sets what the engine wants to know and becomes the engine. NxNative puts its own engine into the game at every start.
   - Not covered: 32-bit games, NVN2 (Switch 2) shaders, games without a profile, code a game unpacks while it runs.
@@ -18,6 +20,9 @@ It has no SwiftUI and starts no other programs beside itself, because Machlator 
 
 Files to add are looked for in `Download`, in the folder `NxNative Games` beside the app's own folder, and in the folders `NxNative` and `switch` of the phone's storage; `prod.keys` lies in any of them.
 They are only read. The result goes into `NxNative Games`, which stays when the app is deleted, with `unpack-log.txt` (file names and key names, never a key's value).
+
+Settings beside Play shows what nxnative lets a player choose for that game: frame rate, console mode, render scale, language, rumble and so on. Only what differs from the game's default is kept, by title ID in the app's
+own defaults, and written into the game's `Contents/Resources/dm/env.txt` between the lines `# NxNative settings` and `# NxNative settings end`. A variable that another line of that file sets is shown and cannot be changed.
 
 A packed game keeps its own engine. The box in the window runs a game with the app's shared one instead: the game's own stays beside it as `dmhost.own` and comes back when the box is off.
 An engine loads only shaders of its own translation chain (`dm/gfx/nvn/dmsh_chain.h`), so the branch stays on a commit whose chain is that of the games in use.
