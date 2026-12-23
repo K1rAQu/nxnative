@@ -178,8 +178,8 @@ static void live_pair(LiveJob *job, NSData *pixel) {   // the lock is held and t
 }
 
 // A stage that is in no package → 1 when it is being translated: after runs when that is over. 0: it has its answer (live_lookup), or is none this translator takes.
-// pixel: the header of the pixel shader in the same program (live_pixel), or nil
-static int live_compile(NSString *key, const NVNshaderData *sd, NSData *pixel, dispatch_block_t after) {
+// drawn_with: the header of the pixel shader in the same program (live_pixel), or nil
+static int live_compile(NSString *key, const NVNshaderData *sd, NSData *drawn_with, dispatch_block_t after) {
     if (!g_live_shaders || !sd->control || !sd->data) return 0;
     uint32_t nctl, ncode; int nvn2;
     nvn_ctl_lens(sd->control, &nctl, &ncode);
@@ -188,7 +188,7 @@ static int live_compile(NSString *key, const NVNshaderData *sd, NSData *pixel, d
     const uint8_t *code = (const uint8_t *)(uintptr_t)sd->data;
     const int stage = live_stage(sd, nvn2);
     if (stage < 0 || (!g_live_library && (nvn2 || (stage > 1 && stage != LIVE_PIXEL)))) return 0;
-    if (!nvn2 || (stage > 1 && stage != LIVE_MESH)) pixel = nil;
+    NSData *pixel = nvn2 && (stage <= 1 || stage == LIVE_MESH) ? drawn_with : nil;
 
     dm_host_mutex_lock(&g_live_mu);
     if (stage == LIVE_RAY) {
