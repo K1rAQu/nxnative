@@ -12158,14 +12158,15 @@ static void msl_image_reset(void) {
     }
 }
 static NSData *msl_data(NSString *path) {   // a file of the library, nil when it has none
-    NSData *d = [NSData dataWithContentsOfFile:path];
+    // Made with alloc / init, so that each goes with its last user instead of waiting for a pool: a game reads thousands of these
+    NSData *d = [[NSData alloc] initWithContentsOfFile:path];
     if (d) return d;
     romfs_img *m; const img_ent *x = msl_image_file(path, &m);
     if (!x) {
         NSString *live = live_artifact(path.lastPathComponent);
-        return live ? [NSData dataWithContentsOfFile:live] : nil;
+        return live ? [[NSData alloc] initWithContentsOfFile:live] : nil;
     }
-    NSMutableData *o = [NSMutableData dataWithLength:(NSUInteger)x->b];
+    NSMutableData *o = [[NSMutableData alloc] initWithLength:(NSUInteger)x->b];
     return romfs_image_read(m->fd, o.mutableBytes, (size_t)x->b, (off_t)x->a) ? o : nil;
 }
 static NSString *exe_rel(const char *rel) {
@@ -12307,7 +12308,7 @@ static void shmap_read(void) {
     MLOG("shader route B (translated Switch originals): shader map %lu entries (%s), metallib directory %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
 }
 
-@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
+@interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, discard_fn, geo_fn, early_fn; NSString *u_name, *upath; id<MTLLibrary> ulib; NSMutableDictionary *ufn; int u_side, ulib_state, u_alpha, u_logic, u_dual, u_depth;   // u_name: the typed-output entry point (dmsh_entry.py fs_uint), nil when the shader has none; in the side library <key>_bx when u_side, else in its own (ulib: that library, loaded on first need when u_side; ulib_state as afn_state); ufn: it specialized per pipeline's target classes, alpha test, logic operation, dual-source blending and depth-output stripping (typed_fn); u_alpha / u_logic / u_dual / u_depth: it holds those four (the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     id<MTLLibrary> xlib; int xlib_state;   // the side library <key>_bx, loaded once on first need (bx_lib) for at_fn, lo_fn and typed_fn
     int early_read_only;   // the early depth entry can discard and requires a read-only test
     int sb_live;   // an eligible c[0] bounded storage binding did not fit its direct Metal buffer (sb_note): its pipelines keep the length-table tests from then on
@@ -12657,7 +12658,61 @@ static id<MTLLibrary> lib_from_map(msl_map f, NSError **err) {
     }
     return lib;
 }
-static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
+// A shader holds code for rare cases behind three function constants: a second sample for a sampler's border colour, a way round for sparse storage, tests against the length table.
+// Metal tells which constants a function declares, and a draw that needs none of the cases takes the function specialized without them (fn_off). Machlator compiles the sources itself
+// and lists no constants, so every draw got the whole shader: about a quarter more instructions in Hogwarts Legacy. There the source is loaded with the three values written in
+// (lean_source): one compile gives the function nearly every draw takes, and a pipeline that does need a case gets the function of the source as it is, compiled then (fn_full).
+// DM_NVN_LEAN=0 loads the whole shaders again.
+static int sw_mode(const char *name, int dflt);
+static int pso4_compiler(void);
+static int lean_on(void) {
+    static int on; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!sw_mode("DM_NVN_LEAN", 1) || pso4_compiler()) return;
+        id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_lean_probe [[function_constant(0)]];\n"
+            "kernel void dm_lean(device uint *o [[buffer(0)]]) { o[0] = is_function_constant_defined(dm_lean_probe) && dm_lean_probe ? 2u : 1u; }\n" options:nil error:nil];
+        id<MTLFunction> f = [lib newFunctionWithName:@"dm_lean"];
+        on = f && !f.functionConstantsDictionary.count;
+        if (on) MLOG("shaders are loaded without the code for rare cases (borders, sparse storage, lengths): this system lists no function constants (DM_NVN_LEAN=0 loads them whole)");
+    });
+    return on;
+}
+// Puts the constants' common values into the source text b[0, n), in place: every new line is shorter and is filled up with spaces. Whether it declares any of them
+static int lean_source(char *b, size_t n) {
+    static const char *const from[3] = {   // dmsh_rewrite.py BORDER_LIVE_FC, SPARSE_LIVE_FC, SB_FITS_FC
+        "constant bool dm_border_live = !is_function_constant_defined(dm_border_off) || !dm_border_off;",
+        "constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;",
+        "constant bool dm_sb_fits_on = is_function_constant_defined(dm_sb_fits) && dm_sb_fits;" };
+    static const char *const to[3] = { "constant bool dm_border_live = false;", "constant bool dm_sparse_live = false;", "constant bool dm_sb_fits_on = true;" };
+    int found = 0;
+    for (int i = 0; i < 3; i++) {
+        size_t fl = strlen(from[i]), tl = strlen(to[i]); char *p = memmem(b, n, from[i], fl);
+        if (p) { memcpy(p, to[i], tl); memset(p + tl, ' ', fl - tl); found = 1; }
+    }
+    return found;
+}
+// A whole text file in malloc'd memory (*n bytes), NULL when it cannot be read. A shader's text is up to half a megabyte and a game has thousands of them, so none of it goes through
+// an object that only a pool would free
+static char *text_file(NSString *path, size_t *n) {
+    int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st; char *b = NULL; size_t got = 0;
+    if (fd < 0) return NULL;
+    if (!fstat(fd, &st) && st.st_size > 0 && (b = malloc((size_t)st.st_size))) {
+        while (got < (size_t)st.st_size) {
+            ssize_t r = read(fd, b + got, (size_t)st.st_size - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        if (got < (size_t)st.st_size) { free(b); b = NULL; }
+    }
+    close(fd); *n = got; return b;
+}
+static char g_lean_tag;   // on a library made from lean_source's text, and on its functions
+@interface FnFull : NSObject { @public NSString *path, *name; id<MTLFunction> fn; int failed; } @end   // on a library: its path; on a function: the whole function beside it
+@implementation FnFull @end
+static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err);
+static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) { return lib_from_file_(path, 0, err); }
+static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err) {   // lean: the caller's pipelines say what they need (fn_dev_b), so the source may lose its rare cases
     int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
         int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
@@ -12674,7 +12729,10 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
             fd = open(live.fileSystemRepresentation, O_RDONLY);
             if (fd < 0) {
                 NSString *sourcePath = [[live stringByDeletingPathExtension] stringByAppendingString:@".runtime.metal"];
-                NSString *source = [NSString stringWithContentsOfFile:sourcePath encoding:NSUTF8StringEncoding error:nil];
+                size_t textLen = 0; char *text = text_file(sourcePath, &textLen);
+                int leaned = text && lean && lean_on() && lean_source(text, textLen);
+                NSString *source = text ? [[NSString alloc] initWithBytes:text length:textLen encoding:NSUTF8StringEncoding] : nil;
+                free(text);
                 if (source) {
                     MTLCompileOptions *options = [MTLCompileOptions new];
                     options.languageVersion = MTLLanguageVersion4_0;
@@ -12683,6 +12741,7 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
                     plain_compile_begin();
                     NSError *error = nil;
                     id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:options error:&error];
+                    if (lib && leaned) { FnFull *of = [FnFull new]; of->path = [path copy]; objc_setAssociatedObject(lib, &g_lean_tag, of, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
                     return lib_mark_file(lib_tag(compile_done(lib, error, err), lib_digest(source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding])), path);
                 }
             }
@@ -12838,10 +12897,36 @@ static void fc_set_mwa(MTLFunctionConstantValues *cv, NSDictionary *fc) {
 // Loads an entry point from lib and records its Metal 4 descriptor in one step, specializing defaults before touching g_fn4 so no concurrent thread ever sees an unspecialized
 // descriptor for a function that declares function constants. Sets dm_bz_fc = DMSH_BLEND_FC_DYNAMIC, dm_rop_fc = DMSH_BLEND_FC_DYNAMIC and dm_mwa3_fc = mwa_on() explicitly when declared
 // so the base descriptor and FN_OFF_BORDER | FN_OFF_SPARSE match the offline pair archive.
+static os_unfair_lock g_lean_lock = OS_UNFAIR_LOCK_INIT;
+static void fn_lean_note(id<MTLFunction> f, id<MTLLibrary> lib, NSString *name) {   // f comes from a lean library: whoever needs the whole function finds it by f
+    FnFull *of = objc_getAssociatedObject(lib, &g_lean_tag);
+    if (!of) return;
+    os_unfair_lock_lock(&g_lean_lock);
+    if (!objc_getAssociatedObject(f, &g_lean_tag)) { FnFull *w = [FnFull new]; w->path = of->path; w->name = [name copy]; objc_setAssociatedObject(f, &g_lean_tag, w, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    os_unfair_lock_unlock(&g_lean_lock);
+}
+static FnFull *fn_lean(id<MTLFunction> f) {   // nil: f is whole
+    if (!f) return nil;
+    os_unfair_lock_lock(&g_lean_lock); FnFull *w = objc_getAssociatedObject(f, &g_lean_tag); os_unfair_lock_unlock(&g_lean_lock);
+    return w;
+}
+static id<MTLFunction> fn_full(FnFull *w, id<MTLFunction> f) {   // the whole function beside the lean f, made when first needed
+    @synchronized(w) {
+        if (!w->fn && !w->failed) {
+            NSError *e = nil; id<MTLLibrary> lib = lib_from_file(w->path, &e);
+            w->fn = [lib newFunctionWithName:w->name];
+            static _Atomic int n; int k = atomic_fetch_add(&n, 1) + 1;
+            if (!w->fn) { w->failed = 1; MLOG("[RED] shader %s: its whole function %s could not be made (%s): drawn without borders, sparse storage and length tests", w->path.lastPathComponent.UTF8String, w->name.UTF8String, e ? e.localizedDescription.UTF8String : "not in the library"); }
+            else if (k <= 4 || !(k & (k - 1))) MLOG("whole shaders beside the lean ones: %d so far, now %s of %s", k, w->name.UTF8String, w->path.lastPathComponent.UTF8String);
+        }
+        return w->fn ?: f;
+    }
+}
 static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) {
     if (!lib || !name) return nil;
     id<MTLFunction> f = [lib newFunctionWithName:name];
     if (!f) return nil;
+    fn_lean_note(f, lib, name);
     NSDictionary *fc = f.functionConstantsDictionary;
     if (!fc.count) return fn4_note(f, lib, name, nil);
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
@@ -12857,6 +12942,7 @@ static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) 
 // The function an MTLDevice pipeline is built from: f specialized through its library (once) when fn_spec left it unspecialized, else f itself
 static id<MTLFunction> fn_dev(id<MTLFunction> f) {
     if (!f) return f;
+    FnFull *whole = fn_lean(f); if (whole) return fn_full(whole, f);
     os_unfair_lock_lock(&g_fn_dev_lock); FnDev *dev = objc_getAssociatedObject(f, &g_fn_dev_tag); os_unfair_lock_unlock(&g_fn_dev_lock);
     if (!dev) return f;
     // Only callers of this function wait for its compilation; the map lock never covers a library/compiler call.
@@ -12942,6 +13028,8 @@ static int fn_has_pool_mark(id<MTLFunction> f) {
 }
 // The function an MTLDevice pipeline is built from (fn_dev), specialized per host spec through its library, once. A failed specialization keeps the defaults
 static id<MTLFunction> fn_dev_b(id<MTLFunction> f, uint64_t off) {
+    const uint64_t lean = FN_OFF_BORDER | FN_OFF_SPARSE | FN_OFF_SB;
+    FnFull *whole = fn_lean(f); if (whole) return (off & lean) == lean ? f : fn_full(whole, f);
     FnOff *o = fn_off(f, off);
     if (!o) return fn_dev(f);
     @synchronized(o) {
@@ -12979,7 +13067,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     }
     if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
-    id<MTLLibrary> lib = lib_from_file(lp, &e);
+    id<MTLLibrary> lib = lib_from_file_(lp, stage == 0 || stage == 1 || stage == 5, &e);
     if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
     if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
     if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
@@ -13061,7 +13149,7 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     }
     if (stage == 1 && [j[@"entry_u"] isKindOfClass:NSString.class]) { o->u_name = j[@"entry_u"]; o->u_side = [j[@"entry_u_side"] boolValue];   // in the side library: looked up when a pipeline takes it (typed_fn)
         o->u_alpha = [j[@"entry_u_alpha"] boolValue]; o->u_logic = [j[@"entry_u_logic"] boolValue]; o->u_dual = [j[@"entry_u_dual"] boolValue]; o->u_depth = [j[@"entry_u_depth"] boolValue];
-        if (!o->u_side) { o->ulib = lib; o->ulib_state = 1; if (![lib newFunctionWithName:o->u_name]) { MLOG("[RED] shader %s: no typed-output entry point %s in its library", pc.UTF8String, o->u_name.UTF8String); o->u_name = nil; } } }
+        if (!o->u_side) { if (objc_getAssociatedObject(lib, &g_lean_tag)) o->upath = lp; else { o->ulib = lib; o->ulib_state = 1; } if (![lib newFunctionWithName:o->u_name]) { MLOG("[RED] shader %s: no typed-output entry point %s in its library", pc.UTF8String, o->u_name.UTF8String); o->u_name = nil; } } }
     if (o->rf.nb) {
         o->ae = [o->fn newArgumentEncoderWithBufferIndex:o->rf.abi];
         int max_aid = -1;
@@ -16950,7 +17038,7 @@ static id<MTLFunction> typed_fn(NvShader *fs, uint32_t cls, int at, int lo, int 
     os_unfair_lock_lock(&g_u_lock); id f = fs->ufn[key]; os_unfair_lock_unlock(&g_u_lock);
     if (!f) {
         NSError *e = nil; const char *why = NULL;
-        if (!fs->ulib_state) { id<MTLLibrary> lib = bx_lib(fs, &e); os_unfair_lock_lock(&g_u_lock); int first = !fs->ulib_state; if (first) { fs->ulib = lib; fs->ulib_state = lib ? 1 : 2; } os_unfair_lock_unlock(&g_u_lock);
+        if (!fs->ulib_state) { id<MTLLibrary> lib = fs->upath ? lib_from_file(fs->upath, &e) : bx_lib(fs, &e); os_unfair_lock_lock(&g_u_lock); int first = !fs->ulib_state; if (first) { fs->ulib = lib; fs->ulib_state = lib ? 1 : 2; } os_unfair_lock_unlock(&g_u_lock);
             static _Atomic int n; int k = first && lib ? atomic_fetch_add(&n, 1) + 1 : 0; if (k && (k <= 3 || !(k & (k - 1)))) MLOG("typed outputs: side library of %s loaded for target classes 0x%x%s%s (%d shaders so far)", fs->key, cls, du ? " (dual-source)" : "", nd ? " (no depth)" : "", k); }
         if (!fs->ulib) why = "no side library";
         else if (!(f = side_spec(fs->ulib, fs->u_name, cls, at, lo, du, nd, lo ? targets : 0, &e))) why = "it did not specialize";
