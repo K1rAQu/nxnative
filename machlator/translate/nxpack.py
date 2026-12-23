@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get('NX_SOURCES') or Path(__file__).resolve().parents[2])
 MARKER = 'nxnative-game.txt'   # the unpacking library's (machlator/unpack/Unpack.cs)
 LAUNCHER = 'nxnative-game'
+PROGRAMS = 'romfs_programs'   # beside romfs.img: there the engine looks for <program index>.img (dm/host/hle_fs.c program_romfs)
 MAP = '# order\tsource index\tstage\tkey\tsource; no shader is in a library: each is translated when the game asks for it\n'
 # The standard shared font (DM_FONT_DIR, dm/tools/make_shared_fonts.py): the app carries none, and the phone's own has Latin, Greek and Cyrillic
 FONTS = ('/System/Library/Fonts/Supplemental/Arial Unicode.ttf', '/system/fonts/Roboto-Regular.ttf', '/system/fonts/DroidSans.ttf')
@@ -52,6 +53,12 @@ def find(build, info):
     return next((p for p in romfs if p.is_file()), None), next((p for p in aoc if p.is_dir() and any(p.iterdir())), None)
 
 
+def programs(build, info):
+    """The folder with the game files of the application's other programs (a Switch 2 Edition's Switch 1 program, nxnup.py), wherever it is now, or None"""
+    build = Path(build); app, part = places(build, info)
+    return next((p for p in (build / 'extract' / f'v{info["version"]}' / PROGRAMS, bundle(part, 'GameData') / PROGRAMS, bundle(app, 'GameData') / PROGRAMS) if p.is_dir()), None)
+
+
 def language(control, want):
     """The game's language: the player's when the game has it, else American English or the first it lists"""
     sys.path[:0] = [p for p in (str(ROOT / 'dm/tools'),) if p not in sys.path]
@@ -70,7 +77,7 @@ def pack(build, info, code, mods, profile, launcher, want):
     """The app of an unpacked game, whole or not at all → its path. code: the rewritten modules (moved in); mods: their names for the engine; launcher: the program that starts it"""
     build = Path(build); app, part = places(build, info)
     extract = build / 'extract' / f'v{info["version"]}'
-    romfs, aoc = find(build, info)
+    (romfs, aoc), others = find(build, info), programs(build, info)
     if not romfs: raise FileNotFoundError(f'the game\'s files are not in {build}')
     c = part / 'Contents'; res = c / 'Resources'; dm = res / 'dm'
     for d in (c / 'MacOS', dm / 'font', bundle(part, 'ShaderLibraries') / 'msl'): d.mkdir(parents=True, exist_ok=True)
@@ -96,6 +103,7 @@ def pack(build, info, code, mods, profile, launcher, want):
         'DMTitleID': info['title'].upper(), 'DMLanguage': lang, 'DMModuleFiles': sorted(p.name for p in Path(code).iterdir()), 'NXOnDevice': True}))
     (c / 'PkgInfo').write_text('APPL????')
     move(romfs, bundle(part, 'GameData') / 'romfs.img')   # from here on the files are the app's; find() knows both places
+    if others: move(others, bundle(part, 'GameData') / PROGRAMS)
     if aoc: move(aoc, bundle(part, 'AddOnContent') / 'aoc')
     if app.is_dir(): shutil.rmtree(app)   # an app of this build made earlier; its files are in the new one already
     os.replace(part, app)

@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PROFILE = ('game.tsv', 'settings.tsv', 'patches.py', '*_defaults.tsv', 'bf_want.tsv', 'shader_facts_manual.tsv')
 SOURCES = (('dm/tools', ('*.py',)),
+           ('scripts', ('pack_nup.py',)),
            ('dm/games', ('*.py', '*.tsv')),
            ('dm/games/*', PROFILE),
            ('dm/gfx/tools', ('*.py', '*.metal', '*.lock')),
@@ -31,7 +32,7 @@ def sources(dst):
                 out = dst / f.relative_to(ROOT); out.parent.mkdir(parents=True, exist_ok=True)
                 data = f.read_bytes().replace(b'\r\n', b'\n')   # a Windows checkout: digests are of the files as they are in git
                 out.write_bytes(data); n += 1; size += len(data)
-    for need in ('dm/tools/patch_nso.py', 'dm/games/game.py', 'dm/games/settings.tsv', 'dm/gfx/tools/dmsh_build.py', 'dm/gfx/nvn/dmsh_chain.h', 'dm/gfx/nvn/dmsh_abi.h', 'dm/mac/min_os.mk', 'machlator/translate/nxmain.py'):
+    for need in ('dm/tools/patch_nso.py', 'dm/games/game.py', 'dm/games/settings.tsv', 'dm/gfx/tools/dmsh_build.py', 'dm/gfx/nvn/dmsh_chain.h', 'dm/gfx/nvn/dmsh_abi.h', 'dm/mac/min_os.mk', 'machlator/translate/nxmain.py', 'scripts/pack_nup.py'):
         if not (dst / need).is_file(): sys.exit(f'{need} is missing')
     sys.path.insert(0, str(ROOT / 'machlator/translate')); sys.dont_write_bytecode = True; import nxwatch
     try: nxwatch.places((dst / 'dm/tools/patch_nso.py').read_text(encoding='utf-8'))

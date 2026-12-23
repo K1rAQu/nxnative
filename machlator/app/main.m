@@ -12,7 +12,8 @@
 // An engine loads only the shader library of its own translation chain, so a game of another chain is left as it is.
 //
 // Add: the player's own NSP, NSZ, XCI and XCZ files are unpacked here, with their own prod.keys (machlator/unpack, a library in this process). The packages and the keys are only read,
-// where they lie: the player picks them with the system's panel, and what is not picked is looked for in the usual places. The result goes into the folder "NxNative Games" beside this app's own folder: Machlator deletes an app's own folder with the app.
+// where they lie: the player picks them with the system's panel, and what is not picked is looked for in the usual places. A NUP file (Switch 2 games, not encrypted) needs no keys: the
+// translating library unpacks it (machlator/translate/nxnup.py) into the same folder. The result goes into the folder "NxNative Games" beside this app's own folder: Machlator deletes an app's own folder with the app.
 // Prepare: an unpacked game's code is rewritten here (machlator/translate, Python and nxnative's own rewriter in this process) and its files become an app beside it, which this window starts as
 // any other. Its shaders are translated while it runs, each when the game first asks for it, by the same library in the engine's process.
 // Settings: what nxnative lets a player choose for a game (dm/games/settings.tsv), as far as it does something here (machlator/translate/nxsettings.py). Only what differs from the game's
@@ -233,9 +234,10 @@ static NSDictionary<NSString *, NSString *> *unpacked_info(NSString *dir) {
     return d;
 }
 
+static BOOL is_nup(NSString *p) { return [p.lowercaseString hasSuffix:@".nup"]; }
 static BOOL is_package(NSString *p) {
     NSString *low = p.lowercaseString;
-    return [low hasSuffix:@".nsp"] || [low hasSuffix:@".nsz"] || [low hasSuffix:@".xci"] || [low hasSuffix:@".xcz"];
+    return is_nup(p) || [low hasSuffix:@".nsp"] || [low hasSuffix:@".nsz"] || [low hasSuffix:@".xci"] || [low hasSuffix:@".xcz"];
 }
 
 // seen: the files already taken, since the phone's storage answers to "switch" and "Switch" alike
@@ -340,6 +342,16 @@ static NSString *rewriting_step(const char *detail) {
     return [NSString stringWithFormat:tr(@"step %d of %d: %@", @"этап %d из %d: %@"), n + 1, (int)steps.count, n >= 0 && n < (int)steps.count ? steps[(NSUInteger)n] : @"?"];
 }
 
+// What nxnup.py says in a word, in the player's language; any other text as it is
+static NSString *reason_text(NSString *text) {
+    if ([text isEqualToString:@"cut"]) return tr(@"the file is cut short, copy it again", @"файл обрезан, скопируйте его заново");
+    if ([text isEqualToString:@"profile"]) return tr(@"nxnative does not know this game yet", @"nxnative пока не знает эту игру");
+    if ([text isEqualToString:@"programs"]) return tr(@"it consists of several programs that start one another, this does not work on the phone yet", @"она состоит из нескольких программ, запускающих друг друга, на телефоне это пока не работает");
+    if ([text isEqualToString:@"32bit"]) return tr(@"a 32-bit game, this does not work on the phone yet", @"32-битная игра, на телефоне это пока не работает");
+    if ([text isEqualToString:@"code"]) return tr(@"the file does not hold the game's code", @"в файле нет кода игры");
+    return text.length ? text : @"?";
+}
+
 // The library's result codes in words; text: what it said itself
 static NSString *failure_text(int code, NSString *text) {
     switch (code) {
@@ -350,7 +362,8 @@ static NSString *failure_text(int code, NSString *text) {
                                               : tr(@"the storage is full", @"закончилось свободное место");
         case 7: return tr(@"stopped", @"остановлено");
         case 8: return [NSString stringWithFormat:tr(@"this folder is in the way, it was not made here: %@", @"мешает папка, созданная не этим приложением: %@"), text];
-        default: return text.length ? text : @"?";
+        case 9: return [text isEqualToString:@"cut"] ? reason_text(text) : [NSString stringWithFormat:tr(@"the file is damaged, copy it again (%@)", @"файл повреждён, скопируйте его заново (%@)"), text];
+        default: return reason_text(text);
     }
 }
 
@@ -364,7 +377,8 @@ static NSString *failure_text(int code, NSString *text) {
 @property(copy) NSArray<NSString *> *packages;        // what Add found
 @property(copy) NSString *prodKeys, *titleKeys, *unpackingTitle;
 @property BOOL choosing;   // the system's panel is open
-@property(copy) NSArray<NSArray<NSString *> *> *found;   // the library's lines about them, split at tabs
+@property(copy) NSArray<NSArray<NSString *> *> *found;   // the libraries' lines about them, split at tabs; one from a NUP file has more fields (F_FILE on)
+@property(copy) NSArray<NSString *> *nups;               // the NUP files those lines count
 @property(copy) NSArray<NSArray<NSString *> *> *toPrepare;   // the unpacked games' folders and names
 @property(strong) NSDate *since;
 @property(strong) NSProgressIndicator *bar;
@@ -374,6 +388,7 @@ static NSString *failure_text(int code, NSString *text) {
 @property(strong) NSMutableDictionary<NSString *, NSString *> *choices;   // what differs from the defaults
 @end
 
+enum { F_FILE = 8, F_PROGRAM, F_CONSOLE, F_NUP_FIELDS };   // machlator/translate/nxnup.py scan: the file's place in nups, the program's index, 1 or 2 for the console
 enum { S_VAR, S_KIND, S_SECTION, S_DEFAULT, S_NEEDS, S_FIXED, S_LABEL, S_NOTE, S_VALUES };   // the fields of a row; from S_VALUES on: value=label
 static NSString *before_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; return r.location == NSNotFound ? s : [s substringToIndex:r.location]; }
 static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; return r.location == NSNotFound ? @"" : [s substringFromIndex:r.location + 1]; }
@@ -563,7 +578,9 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     }
     [self collect];
     NSString *keyFile = [self chosen:@"KeysFile"], *folder = [self chosen:@"GamesFolder"], *files = [self chosen:@"GameFiles"], *gone = tr(@"%@ is not there now", @"%@ сейчас недоступен");
-    NSString *keyText = keyFile && !self.prodKeys ? [NSString stringWithFormat:gone, short_path(keyFile)] : self.prodKeys ? short_path(self.prodKeys) : tr(@"not found", @"не найден");
+    const NSUInteger nups = [self packages:YES].count, keyed = self.packages.count - nups;
+    NSString *keyText = keyFile && !self.prodKeys ? [NSString stringWithFormat:gone, short_path(keyFile)] : self.prodKeys ? short_path(self.prodKeys)
+                                                  : nups && !keyed ? tr(@"not found, NUP files need none", @"не найден, для файлов NUP не нужен") : tr(@"not found", @"не найден");
     NSString *folderText = !folder ? (files ? tr(@"not chosen", @"не выбрана") : tr(@"not chosen, the usual places are searched", @"не выбрана, ищу в обычных местах"))
                                    : is_dir(folder) ? short_path(folder) : [NSString stringWithFormat:tr(@"%@ is not there now", @"%@ сейчас недоступна"), short_path(folder)];
     NSString *fileText = files ? [NSString stringWithFormat:@"%lu", (unsigned long)[files componentsSeparatedByString:@"\n"].count] : tr(@"not chosen", @"не выбраны");
@@ -571,9 +588,10 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
         @[[NSString stringWithFormat:@"prod.keys: %@", keyText], tr(@"Choose the file", @"Выбрать файл"), @"chooseKeys:"],
         @[[NSString stringWithFormat:tr(@"Folder with games: %@", @"Папка с играми: %@"), folderText], tr(@"Choose the folder", @"Выбрать папку"), @"chooseFolder:"],
         @[[NSString stringWithFormat:tr(@"Single files: %@", @"Отдельные файлы: %@"), fileText], tr(@"Choose files", @"Выбрать файлы"), @"chooseFiles:"]];
-    const BOOL ready = self.prodKeys && self.packages.count, chosen = keyFile || folder || files;
+    const BOOL ready = nups || (self.prodKeys && keyed), chosen = keyFile || folder || files;
     NSString *result = self.packages.count ? [NSString stringWithFormat:tr(@"Game files found: %lu", @"Файлов игр найдено: %lu"), (unsigned long)self.packages.count]
-                                           : tr(@"No game files (NSP, NSZ, XCI, XCZ) were found.", @"Файлы игр (NSP, NSZ, XCI, XCZ) не найдены.");
+                                           : tr(@"No game files (NSP, NSZ, XCI, XCZ, NUP) were found.", @"Файлы игр (NSP, NSZ, XCI, XCZ, NUP) не найдены.");
+    if (nups && keyed && !self.prodKeys) result = [result stringByAppendingString:tr(@", only the NUP files can be read without prod.keys", @", без prod.keys прочитаются только файлы NUP")];
     const CGFloat w = 720, row = 44, pad = 16, h = pad * 2 + row * (CGFloat)(rows.count + (note ? 3 : 2));
     NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
     CGFloat y = h - pad - row;
@@ -594,6 +612,13 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     NSButton *next = [self button:tr(@"Show the games", @"Показать игры") action:@selector(readPackages:) at:NSMakeRect(w - pad - 190, y, 190, row - 12) in:v];
     next.enabled = ready;
     self.window.contentView = v;
+}
+
+// The files found: the NUP files, or those that need the player's keys
+- (NSArray<NSString *> *)packages:(BOOL)nup {
+    NSMutableArray *some = [NSMutableArray array];
+    for (NSString *p in self.packages) if (is_nup(p) == nup) [some addObject:p];
+    return some;
 }
 
 // The system's own panel. done gets the paths, or nil when the player chose nothing
@@ -658,7 +683,7 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
             else if (![all containsObject:p]) [all addObject:p];
         }
         [me choose:[all componentsJoinedByString:@"\n"] for:@"GameFiles"];
-        [me setup:wrong ? [NSString stringWithFormat:tr(@"%@ is not an NSP, NSZ, XCI or XCZ file.", @"%@: это не NSP, NSZ, XCI или XCZ."), short_path(wrong)] : nil];
+        [me setup:wrong ? [NSString stringWithFormat:tr(@"%@ is not an NSP, NSZ, XCI, XCZ or NUP file.", @"%@: это не NSP, NSZ, XCI, XCZ или NUP."), short_path(wrong)] : nil];
     }];
 }
 
@@ -668,22 +693,38 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     [self setup:nil];
 }
 
+// Each library reads its own kind of file, one after the other
 - (void)readPackages:(id)sender {
     (void)sender;
-    if (self.busy || !self.prodKeys || !self.packages.count) return;
+    NSArray *keyed = self.prodKeys ? [self packages:NO] : @[];
+    self.nups = [self packages:YES];
+    if (self.busy || !(keyed.count + self.nups.count)) return;
     [self page:@[tr(@"Reading the game files…", @"Читаю файлы игр…")] unpack:nil bar:NO buttons:@[]];
     __weak AppDelegate *me = self;
-    [self run:"nxu_scan" with:@[] done:^(NxJob *job) { [me scanned:job]; }];
+    void (^rest)(NxJob *) = ^(NxJob *first) {
+        if (!me.nups.count) { [me scanned:first ? @[first] : @[]]; return; }
+        NSMutableArray *args = [NSMutableArray arrayWithObject:[me logFile]];
+        [args addObjectsFromArray:me.nups];
+        [me run:"nxt_nup_scan" with:args done:^(NxJob *job) { [me scanned:first ? @[first, job] : @[job]]; }];
+    };
+    if (keyed.count) [self run:"nxu_scan" with:[self keyArgs:@[]] done:rest]; else rest(nil);
 }
 
-// One of the library's calls on a thread of its own: the log, the keys, what the call takes itself, the packages
-- (void)run:(const char *)name with:(NSArray<NSString *> *)more done:(void (^)(NxJob *))done {
+- (NSString *)logFile { return join(games_dir(), @"unpack-log.txt"); }
+
+// What a call of the unpacking library takes: the log, the keys, what the call takes itself, the packages
+- (NSArray<NSString *> *)keyArgs:(NSArray<NSString *> *)more {
+    NSMutableArray *args = [NSMutableArray arrayWithObjects:[self logFile], self.prodKeys, self.titleKeys ?: @"-", nil];
+    [args addObjectsFromArray:more];
+    [args addObjectsFromArray:[self packages:NO]];
+    return args;
+}
+
+// One of the libraries' calls on a thread of its own
+- (void)run:(const char *)name with:(NSArray<NSString *> *)args done:(void (^)(NxJob *))done {
     NSString *why = nil;
     NxJob *job = [NxJob new];
     job.call = unpack_call(name, &why);
-    NSMutableArray *args = [NSMutableArray arrayWithObjects:join(games_dir(), @"unpack-log.txt"), self.prodKeys, self.titleKeys ?: @"-", nil];
-    [args addObjectsFromArray:more];
-    [args addObjectsFromArray:self.packages];
     job.args = [args componentsJoinedByString:@"\n"];
     job.done = done;
     self.busy = YES;
@@ -693,22 +734,26 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     done(job);
 }
 
-- (void)scanned:(NxJob *)job {
+- (void)scanned:(NSArray<NxJob *> *)jobs {
     self.busy = NO;
-    if (job.result) {
-        NSLog(@"NxNative: the packages could not be read: %d %@", job.result, job.text);
-        [self page:@[[NSString stringWithFormat:tr(@"The game files could not be read: %@", @"Не удалось прочитать файлы игр: %@"), failure_text(job.result, job.text)]] unpack:nil bar:NO buttons:self.backButtons];
-        return;
-    }
-    NSMutableArray *found = [NSMutableArray array], *lines = [NSMutableArray array];
+    NSMutableArray *found = [NSMutableArray array], *lines = [NSMutableArray array], *rows = [NSMutableArray array];
     NSMutableDictionary *unpack = [NSMutableDictionary dictionary];
-    for (NSString *line in [job.text componentsSeparatedByString:@"\n"]) {
+    for (NxJob *job in jobs) {   // one library's trouble leaves the other's games
+        if (!job.result) { [rows addObjectsFromArray:[job.text componentsSeparatedByString:@"\n"]]; continue; }
+        NSLog(@"NxNative: the packages could not be read: %d %@", job.result, job.text);
+        [lines addObject:[NSString stringWithFormat:tr(@"The game files could not be read: %@", @"Не удалось прочитать файлы игр: %@"), failure_text(job.result, job.text)]];
+    }
+    for (NSString *line in rows) {
         NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
         if (f.count >= 3 && [f[0] isEqualToString:@"bad"]) {
-            [lines addObject:[NSString stringWithFormat:tr(@"%@ was not read: %@", @"%@ не прочитан: %@"), f[1], f[2]]];
+            [lines addObject:[NSString stringWithFormat:tr(@"%@ was not read: %@", @"%@ не прочитан: %@"), f[1], reason_text(f[2])]];
         } else if (f.count >= 8 && [f[0] isEqualToString:@"game"]) {
             NSString *name = f[2].length ? f[2] : f[1], *why = f[7];
-            if ([why isEqualToString:@"base"]) {
+            const BOOL nup = f.count >= F_NUP_FIELDS;
+            if (nup) name = [name stringByAppendingString:[f[F_CONSOLE] isEqualToString:@"2"] ? @", Switch 2" : @", Switch 1"];   // one file can hold the game for both
+            if (nup && why.length) {
+                [lines addObject:[NSString stringWithFormat:@"%@: %@", name, reason_text(why)]];
+            } else if ([why isEqualToString:@"base"]) {
                 [lines addObject:[NSString stringWithFormat:tr(@"%@: only an update or DLC, the base game's file is missing", @"%@: только обновление или DLC, нет файла самой игры"), name]];
             } else if (why.length) {
                 [lines addObject:[NSString stringWithFormat:@"%@: %@", name, failure_text(4, why)]];
@@ -739,7 +784,10 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     self.unpackingTitle = f[1];
     NSDate *from = [NSDate date];
     __weak AppDelegate *me = self;
-    [self run:"nxu_unpack" with:@[f[1], dir, [NSString stringWithFormat:@"%lld", free_bytes(dir)]] done:^(NxJob *job) {
+    NSString *space = [NSString stringWithFormat:@"%lld", free_bytes(dir)];
+    const NSUInteger file = f.count >= F_NUP_FIELDS ? (NSUInteger)atoi(f[F_FILE].UTF8String) : NSNotFound;
+    const BOOL nup = file < self.nups.count;
+    [self run:nup ? "nxt_nup_unpack" : "nxu_unpack" with:nup ? @[[self logFile], self.nups[file], f[1], dir, space] : [self keyArgs:@[f[1], dir, space]] done:^(NxJob *job) {
         [me unpacked:job name:name seconds:-from.timeIntervalSinceNow];
     }];
     if (self.busy) self.timer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self selector:@selector(progress:) userInfo:nil repeats:YES];
@@ -835,6 +883,8 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     }
     NSMutableArray *lines = [NSMutableArray arrayWithObject:[NSString stringWithFormat:tr(@"%@ is ready, it took %.0f s.", @"%@ готова, это заняло %.0f с."), name, took]];
     if ([job.text hasSuffix:@"\nuntried"]) [lines addObject:tr(@"nxnative was not tried with this version of the game: it may not work.", @"Именно эту версию игры nxnative не проверял: она может не заработать.")];
+    if ([job.text rangeOfString:@"\nodd"].location != NSNotFound)
+        [lines addObject:tr(@"Some of its files were damaged before the NUP file was made: parts of the game may be missing.", @"Часть файлов игры была повреждена ещё до создания файла NUP: чего-то в игре может не хватать.")];
     [lines addObject:tr(@"Its shaders are translated while it runs: the first loading is long and new places stutter, later starts are faster.", @"Шейдеры переводятся во время игры: первая загрузка долгая и в новых местах будут подтормаживания, дальше быстрее.")];
     [self page:lines unpack:nil bar:NO buttons:@[@[tr(@"To the games", @"К играм"), @"reload:"]]];
 }
@@ -1028,9 +1078,10 @@ int main(int argc, char **argv) {
         if (argc > 1 && !strcmp(argv[1], "--check-library")) {   // the build's own check
             NSString *why = nil;
             BOOL ok = unpack_call("nxu_scan", &why) && unpack_call("nxu_unpack", &why);
-            nxu_call prepare = ok ? unpack_call("nxt_prepare", &why) : NULL, settings = ok ? unpack_call("nxt_settings", &why) : NULL;
+            nxu_call prepare = ok ? unpack_call("nxt_prepare", &why) : NULL, settings = ok ? unpack_call("nxt_settings", &why) : NULL, nup = ok ? unpack_call("nxt_nup_scan", &why) : NULL;
             char out[512] = "";
-            if (ok) ok = prepare && settings && prepare("/nowhere\n-\nen-US", out, sizeof out, NULL) == 1 && settings("/nowhere\nen", out, sizeof out, NULL) == 1;   // Python started and its own code answered
+            if (ok) ok = prepare && settings && nup && unpack_call("nxt_nup_unpack", &why) && prepare("/nowhere\n-\nen-US", out, sizeof out, NULL) == 1 && settings("/nowhere\nen", out, sizeof out, NULL) == 1
+                       && nup("/nowhere", out, sizeof out, NULL) == 2;   // Python started and its own code answered; the last one: with its zstd and LZ4 there
             printf("%s\n", ok ? "both libraries are there" : why ? why.UTF8String : out);
             return !ok;
         }

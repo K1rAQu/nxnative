@@ -79,6 +79,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/python.tar.gz" -C "$RUNNER_TEMP"
           "$RUNNER_TEMP/python/bin/python3" -m pip install --quiet --disable-pip-version-check --only-binary :all: cryptography
           "$RUNNER_TEMP/python/bin/python3" machlator/unpack/test_unpack.py machlator/dist/NxNative.app/Contents/Frameworks/libnxunpack.dylib
+          PYTHONPATH=machlator/dist/NxNative.app/Contents/Resources/translate/python/packages "$RUNNER_TEMP/python/bin/python3" machlator/translate/test_nup.py   # with the app's own lz4
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NxNative-Machlator

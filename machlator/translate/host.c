@@ -43,7 +43,9 @@ extern void PyEval_RestoreThread(PyThreadState *);
 #endif
 
 enum { WORKERS = 4 };
-typedef struct call { int kind; const char *s[6]; void *progress; char *out; int size, result, done; struct call *next; } call_t;   // kind 1: prepare, 2: a shader, 3: a game's settings
+// nxmain.py's functions. The shader (2) has arguments of its own, the others a text and the progress
+static const char *const g_names[] = {"", "prepare", "shader", "settings", "nup_scan", "nup_unpack"};
+typedef struct call { int kind; const char *s[6]; void *progress; char *out; int size, result, done; struct call *next; } call_t;   // kind: the function's place in g_names
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_wake = PTHREAD_COND_INITIALIZER, g_done = PTHREAD_COND_INITIALIZER;
 static call_t *g_calls;   // not taken yet, the oldest first
@@ -100,7 +102,7 @@ static PyObject *string(const char *s) { return PyUnicode_DecodeUTF8(s ? s : "",
 static void serve(call_t *c, PyObject *module, int worker) {
     c->result = -1;
     if (!module) { text_out(c, "Python does not start"); return; }
-    PyObject *f = PyObject_GetAttrString(module, c->kind == 1 ? "prepare" : c->kind == 3 ? "settings" : "shader"), *args = PyTuple_New(c->kind == 2 ? 7 : 2), *r = NULL;
+    PyObject *f = PyObject_GetAttrString(module, g_names[c->kind]), *args = PyTuple_New(c->kind == 2 ? 7 : 2), *r = NULL;
     if (f && args) {
         if (c->kind != 2) {
             PyTuple_SetItem(args, 0, string(c->s[0]));
@@ -198,6 +200,18 @@ EXPORT int nxt_prepare(const char *args, char *out, int size, void *progress) {
 // The same signature. args: the game's app and the language of the texts (ru or en), a line each; out: a line for each setting (nxsettings.py)
 EXPORT int nxt_settings(const char *args, char *out, int size, void *progress) {
     call_t c = {.kind = 3, .s = {args}, .progress = progress, .out = out, .size = size};
+    return hand_over(&c);
+}
+
+// The same signature, for .nup files (nxnup.py). args: the log, then the files, a line each; out: a line for each game in them
+EXPORT int nxt_nup_scan(const char *args, char *out, int size, void *progress) {
+    call_t c = {.kind = 4, .s = {args}, .progress = progress, .out = out, .size = size};
+    return hand_over(&c);
+}
+
+// args: the log, the file, the title ID, the folder for games and the bytes free there, a line each; out: the folder made
+EXPORT int nxt_nup_unpack(const char *args, char *out, int size, void *progress) {
+    call_t c = {.kind = 5, .s = {args}, .progress = progress, .out = out, .size = size};
     return hand_over(&c);
 }
 
