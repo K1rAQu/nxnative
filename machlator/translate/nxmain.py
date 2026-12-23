@@ -57,18 +57,18 @@ _shaders = None
 _count = [0, 0.0]
 
 
-def shader(library_folder, profile, cache, chain, folder, key):
-    """The engine's request (nxshaders.request) → 0 when it is answered"""
+def shader(library_folder, profile, cache, chain, folder, key, worker):
+    """The engine's request (nxshaders.request) → 0 when it is answered. worker: which of host.c's threads this is, each with an interpreter and a folder of its own"""
     global _shaders
     import nxshaders
     try:
         if _shaders is None or _shaders.chain != chain:
             lib = Path(library_folder)
-            _shaders = nxshaders.Shaders(nxshaders.Programs(lib / f'libdmsh_xlate{SUFFIX}', lib / f'libspirv_cross_nx{SUFFIX}'), profile, Path(cache) / 'work', chain)
+            _shaders = nxshaders.Shaders(nxshaders.Programs(lib / f'libdmsh_xlate{SUFFIX}', lib / f'libspirv_cross_nx{SUFFIX}'), profile, Path(cache) / f'work{worker or ""}', chain)
         t = time.monotonic()
         r = nxshaders.request(_shaders, cache, folder, key)
         _count[0] += 1; _count[1] += time.monotonic() - t
-        if _count[0] % 50 == 0: print(f'[translate] {_count[0]} shaders asked for, {_count[1]:.1f} s in all', file=sys.stderr, flush=True)
+        if _count[0] % 50 == 0: print(f'[translate] worker {worker}: {_count[0]} shaders, {_count[1]:.1f} s in all', file=sys.stderr, flush=True)
         return r
     except BaseException:
         traceback.print_exc()

@@ -25,6 +25,18 @@ class Programs:
             f.restype = ctypes.c_void_p
             f.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)]
         self.cross.nx_free.argtypes = [ctypes.c_void_p]; self.cross.nx_free.restype = None
+        self.cross.nx_wrap_signed.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t)]
+
+    def wrapper(self, script):
+        """dmsh_wrap.wrap_signed_integers through the library; what the library does not take goes to the script, whose errors are the ones reported"""
+        def wrap(data):
+            out, n = ctypes.c_void_p(), ctypes.c_size_t()
+            r = self.cross.nx_wrap_signed(data, len(data) // 4, ctypes.byref(out), ctypes.byref(n)) if len(data) % 4 == 0 else -1
+            if r < 0: return script(data)
+            if not r: return data
+            try: return ctypes.string_at(out.value, n.value * 4)
+            finally: self.cross.nx_free(out)
+        return wrap
 
     def convert(self, call, path, option):   # → (whether it was converted, the text or the reason)
         data = Path(path).read_bytes()
@@ -88,16 +100,18 @@ class Shaders:
         for n in ('game.tsv', 'bf_want.tsv', 'shader_facts_manual.tsv'):
             if (Path(profile) / n).is_file(): shutil.copyfile(Path(profile) / n, own / n)
         for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv'): (own / n).write_bytes(b'')   # not touch(): it sets the time first and makes no file when a system without utimensat says that worked
+        os.putenv = os.unsetenv = lambda *a: None   # the tools read os.environ: the process's own environment is left alone, the game and the other workers use it meanwhile
         os.environ.update(DM_GAME=str(own), DMSH_SOURCE_ONLY='1', DMSH_TARGETS='mac', J='1', DMSH_PROCS='0', WORK=str(self.work))
         for n in ('IOSOUT', 'DMSH_CAS', 'DMSH_PREFILL', 'DMSH_PROGRESS', 'XLATE', 'SPIRV_CROSS'): os.environ.pop(n, None)
         for p in (TOOLS, ROOT / 'dm/tools', ROOT / 'dm/games'):
             if str(p) not in sys.path: sys.path.insert(0, str(p))
-        import dmsh_chain, dmsh_pch, tool_lock
+        import dmsh_chain, dmsh_pch, dmsh_wrap, tool_lock
         # The app's sources are those the engine beside them was built from: their digest was taken then (build_app.sh), and the libraries are no programs to hash
         dmsh_chain.version = lambda: chain
         dmsh_chain.xlate_source_sha = lambda *a: 'library'
         tool_lock.check_tools = lambda *a, **k: []
         dmsh_pch.spawn_run = programs.run
+        dmsh_wrap.wrap_signed_integers = programs.wrapper(dmsh_wrap.wrap_signed_integers)
         self.ns = self.definitions(programs)
         import shader_split
         self.split = shader_split
@@ -162,8 +176,8 @@ def request(shaders, cache, folder, key):
     try:
         out = Path(cache) / 'source' / shaders.chain / key
         known = out / 'stage'
-        if known.is_file(): stage = known.read_text()
-        else:
+        stage = known.read_text() if known.is_file() else ''
+        if stage not in shaders.split.STAGE_NAME.values():   # none, or one cut short
             stage = shaders.translate(key, (folder / 'control').read_bytes(), (folder / 'code').read_bytes(), out)
             known.write_text(stage)
         (folder / 'result.json').write_text(json.dumps({'stage': stage, 'directory': str(out)}))

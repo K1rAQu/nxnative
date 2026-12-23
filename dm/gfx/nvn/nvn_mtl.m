@@ -31635,7 +31635,7 @@ static dispatch_queue_t progpf_queue(void) {
         for (int i = 0; i < n; i++) q[i] = dispatch_queue_create("dm.nvn.prog-prefetch", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
     return q[atomic_fetch_add(&rr, 1) % (unsigned)n];
 }
-// A Mac development run can build a missing stage here while nvnProgramSetShaders still has the input bytes.
+// A Mac development run can build a missing stage from here: nvnProgramSetShaders still has the input bytes, and live_compile copies them.
 // A program's libraries are loaded in the background when the game makes the program (most of them while it loads a scene), and the next submission
 // takes them (warm_claim) instead of its first draw loading each on the submit thread: in Donkey Kong Bananza a level's first frames loaded 3 to 7 libraries there, 20-90 ms
 // with the drive idle and up to 4 s with it busy. A draw that comes before its library has loaded loads it itself, as before. DM_NVN_PREFETCH=0 turns it off
@@ -31659,6 +31659,21 @@ static int prefetch_on(void) {
     }
     return v;
 }
+// One stage's library in the background, once its key is in the package or translated
+static void progpf_load(NSString *k, int zero, uint32_t gen) {
+    NSString *stage = shader_stage(k);
+    int st = stage ? stage_of(stage) : -1;
+    if (st < 0) return;   // not in the package: a built-in kernel (prog_get)
+    NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
+    if (!progpf_first(ck)) return;
+    dispatch_async(progpf_queue(), ^{ @autoreleasepool {
+        NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
+        if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) pull_load(sh);   // its pulling entry too, as the prewarm does (warm_shader)
+        if (!sh) return;
+        WarmItem *item = [WarmItem new]; item->kind = 0; item->key = ck; item->shader = sh; warm_enqueue(item);
+        if (!g_progpf_loaded++) MLOG("shader prefetch at program creation: first library %s loaded in the background (DM_NVN_PREFETCH=0 turns it off)", pc.UTF8String);
+    } });
+}
 void mtl_prog_prefetch(const prog_t *cp) {
     prog_t *p = (prog_t *)cp;
     if (!g_dev) return;
@@ -31674,26 +31689,12 @@ void mtl_prog_prefetch(const prog_t *cp) {
     for (unsigned i = 0; i < p->nstage; i++) {
         uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
         NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
-        NSString *stage = shader_stage(k);
-#if TARGET_OS_OSX
-        if (!stage && g_live_shaders && !builtin_has(k.UTF8String)) {
-            live_compile(k, &p->sd[i]);
-            stage = shader_stage(k);
-        }
-#endif
-        if (!prefetch) continue;
-        int st = stage ? stage_of(stage) : -1;
-        if (st < 0) continue;   // not in the package: a built-in kernel (prog_get)
         uint32_t gen = atomic_load(&g_depth_dev_gen);
-        NSString *pc = [k stringByAppendingString:@"_b"], *ck = shcache_key(pc, st, zero);
-        if (!progpf_first(ck)) continue;
-        dispatch_async(progpf_queue(), ^{ @autoreleasepool {
-            NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
-            if (sh && st == 0 && sh->has_pull && !sh->layer_out && hybrid_on()) pull_load(sh);   // its pulling entry too, as the prewarm does (warm_shader)
-            if (!sh) return;
-            WarmItem *item = [WarmItem new]; item->kind = 0; item->key = ck; item->shader = sh; warm_enqueue(item);
-            if (!g_progpf_loaded++) MLOG("shader prefetch at program creation: first library %s loaded in the background (DM_NVN_PREFETCH=0 turns it off)", pc.UTF8String);
-        } });
+#if TARGET_OS_OSX
+        // A missing stage is translated in the background, its library loaded after that; whoever asks for the stage before then waits for it (live_lookup)
+        if (g_live_shaders && !g_shmap[k] && !builtin_has(k.UTF8String) && live_compile(k, &p->sd[i], prefetch ? ^{ progpf_load(k, zero, gen); } : nil)) continue;
+#endif
+        if (prefetch) progpf_load(k, zero, gen);
     }
 }
 // Dispatches share the open copy encoder (a Metal 4 compute encoder) with the copies and dispatches around them, each ordered after everything the encoder already holds by a barrier inside it,
