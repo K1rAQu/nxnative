@@ -14,7 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer   # as in tests.yml
+  # Not tests.yml's Xcode 27 on the preview image xcode-27: a run waited 15 minutes for such a machine and got none, most of the time (2026-12). What the engine takes
+  # from macOS 27 it has another way for (dm/gfx/nvn/nvn_mtl.m, DM_MFX27)
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
   CCACHE_MAXSIZE: 2G
   CCACHE_COMPILERCHECK: content
 
@@ -25,7 +27,7 @@ defaults:
 jobs:
   dmg:
     name: Disk image
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,8 +37,8 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ccache
-          key: ccache-machlator-xcode27-${{ github.sha }}
-          restore-keys: ccache-machlator-xcode27-
+          key: ccache-machlator-xcode26-${{ github.sha }}
+          restore-keys: ccache-machlator-xcode26-
       - name: Set up ccache
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
@@ -44,7 +46,7 @@ jobs:
           command -v ccache || brew install ccache
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
       - name: Install the selected Xcode's Metal toolchain
-        run: xcodebuild -downloadComponent MetalToolchain   # a separate component, not included in the xcode-27 image
+        run: xcodebuild -downloadComponent MetalToolchain   # a separate component, not included in every image
       - name: .NET SDK 10
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh

@@ -2,7 +2,7 @@
 # NxNative.app for Machlator and its disk image: the library window (machlator/app/main.m) with one engine for every game inside, the library that unpacks packages (machlator/unpack) and
 # the one that translates a game's code and shaders on the device (machlator/translate: Python, the shader translator and spirv-cross in one process).
 #   machlator/build_app.sh            builds the engine and the app into machlator/dist, and NxNative-Machlator.dmg beside it
-# Needs a Mac with the Xcode the project supports (README) and its Metal toolchain, and the .NET SDK 10 (DOTNET_ROOT) for the unpacking library. CCACHE is passed on to the engine's make.
+# Needs a Mac with Xcode 26.6 or later and its Metal toolchain, and the .NET SDK 10 (DOTNET_ROOT) for the unpacking library. CCACHE is passed on to the engine's make.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
