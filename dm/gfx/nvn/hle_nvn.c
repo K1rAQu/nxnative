@@ -1362,6 +1362,17 @@ void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode) {
     memcpy(&own, c + 0x20, 4);
     *nctl = own >= 0x760 && own < 0x880 ? own : 0x880;
 }
+// NVN2: the section's own length at +0x30, or where that is 0 (in memory, agl) up to the last field a translation reads, +0xc8, and the transform feedback table a graphics stage's +0xc4 / +0xc8 delimit
+uint32_t nvn_ctl_whole(const void *control, int *nvn2) {
+    const uint8_t *c = control; uint32_t n, ncode, table[2];
+    *nvn2 = nvn2_ctl(c);
+    if (!*nvn2) { nvn_ctl_lens(c, &n, &ncode); return n; }
+    memcpy(&n, c + 0x30, 4);
+    if (n >= NVN2_KEY_CTL && n < 0x10000) return n;
+    if (c[0x56] >= 5 && c[0x56] <= 8) return 0xcc;
+    memcpy(table, c + 0xc4, sizeof table);
+    return table[0] >= 0xcc && table[0] < 0x200 && table[1] > table[0] && table[1] - table[0] <= 4 + 4 * 4 + 4 * 3 * 128 ? table[1] : 0xcc;
+}
 static int keys_hash(const NVNshaderData *sd, int mapped, uint8_t out[8]) {
     uint32_t ncode = 0, nctl;
     if (!sd->control) return 0;
@@ -1420,11 +1431,11 @@ NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData 
             k->ncode[i] = ncode; k->ncode_ok |= (uint8_t)(1u << i);
         }
         if (keys_hash(&sd[i], 1, k->key[i])) k->ok |= (uint8_t)(1u << i);
-        // A stage keyed later (its code area is in no memory pool yet) is keyed from the host's copy of its control section's key bytes, as NVN lets the game free its own
+        // A stage keyed later (its code area is in no memory pool yet) is keyed from the host's copy of its control section, as NVN lets the game free its own
         // once this call returns; DM_NVN_SHDUMP keeps a copy of every stage, for the replay layer to save shaders missing from the map (it writes the same bytes). The program
         // and its copies point at it, so it stays as long as the process, as the record does. nvn_ctl_lens reads it again: NVN's key bytes hold +0x20 and +0x704, NVN2's +0x44
         if (sd[i].control && (dump || !(k->ok >> i & 1))) {
-            uint32_t nctl, ncode; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
+            int nvn2; uint32_t nctl = nvn_ctl_whole(sd[i].control, &nvn2);
             void *c = malloc(nctl); memcpy(c, sd[i].control, nctl); o->sd[i].control = c;
         }
         // Diagnostic: trace the loader of selected shader keys (comma-separated hex).
@@ -4933,8 +4944,17 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     }
     uintptr_t from = (uintptr_t)ph->mem + (uintptr_t)r->poff;
     vm_prot_t cur, max;
-    kern_return_t kr = vm_remap(mach_task_self(), &to, r->size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from, FALSE, &cur, &max, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS || to != (vm_address_t)(v->base + r->voff)) { LOG("[RED] virtual pool remap %#lx → %p (%#llx bytes) failed: %d", (unsigned long)from, (void *)(v->base + r->voff), (unsigned long long)r->size, kr); return 0; }
+    // Where the system cannot show the same pages at a second address (Machlator on a graphics driver without what that needs), the request is a per-run shadow copy like a misaligned one.
+    // remap: 1 it has worked before, -1 the very first one failed, so none is tried again. Caller holds g_vp_mu.
+    static int remap;
+    kern_return_t kr = remap < 0 ? KERN_FAILURE : vm_remap(mach_task_self(), &to, r->size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)from, FALSE, &cur, &max, VM_INHERIT_NONE);
+    int moved = kr == KERN_SUCCESS && to == (vm_address_t)(v->base + r->voff);
+    if (moved) remap = 1;
+    else {
+        if (!remap) { remap = -1; LOG("[nvn] virtual pool %p: this system cannot map memory at two addresses (%d): sparse mappings are kept as copies", (const void *)v->pool, kr); }
+        if (vshadow_map(v, r, ph->mem + r->poff)) return 1;
+    }
+    if (!moved) { LOG("[RED] virtual pool remap %#lx → %p (%#llx bytes) failed: %d", (unsigned long)from, (void *)(v->base + r->voff), (unsigned long long)r->size, kr); return 0; }
     mprotect((void *)to, r->size, PROT_READ | PROT_WRITE);   // the source may be write-protected by the dirty tracker at this moment; the alias itself is plain memory
     vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1);
     uint64_t end = (uint64_t)r->voff + r->size;

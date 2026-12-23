@@ -413,6 +413,7 @@ int prog_key(const prog_t *p, unsigned stage, uint8_t key[8]);
 uint32_t prog_code_len(const prog_t *p, unsigned stage);
 int nvn_shader_key(const NVNshaderData *shader, uint8_t key[8]);   // standard content key, synchronous readable input (also used for RT module snapshots)
 void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode);   // a control section's bytes in the shader key and its code area's length (NVN or NVN2), hle_nvn.c
+uint32_t nvn_ctl_whole(const void *control, int *nvn2);   // a control section's bytes a translation reads, which for NVN2 are more than the key's, hle_nvn.c
 void mtl_reg_samp(int id, const samp_par *p);
 void mtl_prog_release(prog_t *p);
 const prog_t *own_prog_record(const prog_t *p);   // immutable host copy of p at record/init time, keyed by serial (nvn_owner.m)

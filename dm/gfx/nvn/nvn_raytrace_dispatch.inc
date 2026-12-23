@@ -27,7 +27,7 @@ static uint8_t rtd_image_class(unsigned slot) { // registration lock held
     return dpf == NVN_DPF_FLOAT ? 0 : dpf == NVN_DPF_SINT ? 1 : dpf == NVN_DPF_UINT ? 2 : 3;
 }
 static void dispatch_rays(const p_rt_dispatch *dp) {
-    if (!dp->width || !dp->height || !dp->depth) return;
+    if (!dp->width || !dp->height || !dp->depth || rtp_absent()) return;
     unsigned xb = rtd_bits(dp->width), zb = rtd_bits(dp->depth);
     if (dp->width > 0x40000000 || dp->height > 0x40000000 || dp->depth > 0x40000000 ||
         (uint64_t)dp->width * dp->height > 0x40000000ull / dp->depth || xb + zb + rtd_bits(dp->height) > 32)

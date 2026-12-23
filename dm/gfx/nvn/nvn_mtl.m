@@ -31774,13 +31774,16 @@ void mtl_prog_prefetch(const prog_t *cp) {
 #endif
     shmap_read_once();   // the map only: the prewarm starts on the submit thread (shmap_load)
     int zero = program_depth_zero(p);
+#if TARGET_OS_OSX
+    NSData *pixel = g_live_shaders ? live_pixel(p) : nil;
+#endif
     for (unsigned i = 0; i < p->nstage; i++) {
         uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
         NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
         uint32_t gen = atomic_load(&g_depth_dev_gen);
 #if TARGET_OS_OSX
         // A missing stage is translated in the background, its library loaded after that; whoever asks for the stage before then waits for it (live_lookup)
-        if (g_live_shaders && !g_shmap[k] && !builtin_has(k.UTF8String) && live_compile(k, &p->sd[i], prefetch ? ^{ progpf_load(k, zero, gen); } : nil)) continue;
+        if (g_live_shaders && !g_shmap[k] && !builtin_has(k.UTF8String) && live_compile(k, &p->sd[i], pixel, prefetch ? ^{ progpf_load(k, zero, gen); } : nil)) continue;
 #endif
         if (prefetch) progpf_load(k, zero, gen);
     }

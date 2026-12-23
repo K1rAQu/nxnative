@@ -4,15 +4,20 @@ dmsh_build.py stays as it is. Its definitions (all of it up to where it plans a 
 starts, dmsh_xlate and spirv-cross, are libraries here (Programs). The output is what the engine's runtime path reads (dm/gfx/nvn/nvn_live.inc): <key>_b.json and the Metal sources
 <key>_b*.runtime.metal in a folder per shader.
 
-Not covered, as in dmsh_live.py: what needs the whole library (a vertex shader's padding for its pixel shaders, mesh libraries), and NVN2's stages.
+NVN2's stages (Switch 2, Ampere code) go the same way, vertex to compute, task and mesh. What a stage needs besides its own bytes is what the pixel shaders drawn with it read: the engine
+gives the program headers of the pixel stages it was seen with (the file pixels), and a vertex or mesh shader writes what they read and it does not (Shaders.partners).
+
+Not covered, as in dmsh_live.py: what needs the whole library (an NVN1 vertex shader's padding, mesh libraries for geometry shaders). Ray tracing modules, which the packer links into
+one library (dmsh_rt.py), are refused; the engine skips their dispatches.
 """
-import ctypes, json, os, shutil, struct, subprocess, sys, tempfile, threading, traceback
+import ctypes, json, os, re, shutil, struct, subprocess, sys, tempfile, threading, traceback
 from pathlib import Path
 
 ROOT = Path(os.environ.get('NX_SOURCES') or Path(__file__).resolve().parents[2])   # the repository, or its copy in the app
 TOOLS = ROOT / 'dm/gfx/tools'
 END = '\nkeys = build_keys('   # dmsh_build.py: the definitions end here and a build begins
-STAGES = ('vs', 'ps', 'cs', 'gs', 'hs', 'ds')
+STAGES = ('vs', 'ps', 'cs', 'gs', 'hs', 'ds', 'ts', 'ms')
+SPH2 = 0x80   # bytes of an NVN2 program header
 
 
 class Programs:
@@ -82,10 +87,29 @@ class Programs:
         return subprocess.CompletedProcess(args, 0, text, '')
 
 
-def control_facts(stage, control):
-    """What shader_split.py reads for the answer table: a compute shader's thread group and shared memory (NVN1)"""
+CAST = re.compile(r'as_type<u?int\d?>\((?=\s*(in\.)?(\w+))')   # a cast may hold another
+LOCAL = re.compile(r'\b(?:float\d?|uint\d?|int\d?)\s+([A-Za-z_]\w*)\s*=\s*in\.(\w+)')
+
+
+def float_int_uses(strip):
+    """dmsh_vin._float_int_uses, which searches the whole shader again for every input (a quarter of all the time a game's shaders took), in one pass. strip: the script's _FMNMX_RE"""
+    def uses(members, body):
+        scan = strip.sub('', body)
+        inputs, names = set(), set()
+        for m in CAST.finditer(scan):
+            at = m.start()
+            if at and (scan[at - 1].isalnum() or scan[at - 1] == '_'): continue
+            if m[1]: inputs.add(m[2])
+            names.add('in' if m[1] else m[2])
+        inputs.update(n for v, n in LOCAL.findall(scan) if v in names)
+        return [x for x in members if x[0] == 'float4' and x[1] in inputs]
+    return uses
+
+
+def control_facts(stage, control, nvn2):
+    """What shader_split.py reads for the answer table (write_packages): a compute shader's thread group and shared memory"""
     if stage != 'cs': return {}
-    x, y, z, shared = struct.unpack_from('<4I', control, 0x748)
+    x, y, z, shared = struct.unpack_from('<4I', control, 0x58 if nvn2 else 0x748)
     return {'local': [x, y, z], 'shared': (shared + 15) // 16 * 16}
 
 
@@ -105,16 +129,20 @@ class Shaders:
         for n in ('IOSOUT', 'DMSH_CAS', 'DMSH_PREFILL', 'DMSH_PROGRESS', 'XLATE', 'SPIRV_CROSS'): os.environ.pop(n, None)
         for p in (TOOLS, ROOT / 'dm/tools', ROOT / 'dm/games'):
             if str(p) not in sys.path: sys.path.insert(0, str(p))
-        import dmsh_chain, dmsh_pch, dmsh_wrap, tool_lock
+        import dmsh_chain, dmsh_pch, dmsh_vin, dmsh_wrap, tool_lock
         # The app's sources are those the engine beside them was built from: their digest was taken then (build_app.sh), and the libraries are no programs to hash
         dmsh_chain.version = lambda: chain
         dmsh_chain.xlate_source_sha = lambda *a: 'library'
         tool_lock.check_tools = lambda *a, **k: []
         dmsh_pch.spawn_run = programs.run
         dmsh_wrap.wrap_signed_integers = programs.wrapper(dmsh_wrap.wrap_signed_integers)
+        dmsh_vin._float_int_uses = float_int_uses(dmsh_vin._FMNMX_RE)
         self.ns = self.definitions(programs)
         import shader_split
         self.split = shader_split
+        self.reads, self.mesh = {}, None   # of the shader being translated (partners)
+        self.ns['partner_inputs'] = lambda key: set(self.reads)
+        self.ns['partner_reads'] = lambda key: self.mesh_reads()
         self.manual = {}
         if (own / 'shader_facts_manual.tsv').is_file():
             for ln in (own / 'shader_facts_manual.tsv').read_text(encoding='utf-8').splitlines():
@@ -133,11 +161,31 @@ class Shaders:
         ns['MTL'] = ns['SourceOutputs']()
         return ns
 
-    def translate(self, key, control, code, out):
-        """One shader's files into the folder out (made whole or not at all) → its stage's name. ValueError with the reason when it cannot be translated"""
+    def partners(self, pixels):
+        """{location: component mask} the NVN2 pixel shaders read whose program headers follow one another in pixels"""
+        got = {}
+        for o in range(0, len(pixels) - SPH2 + 1, SPH2):
+            for n, mask in self.ns['dmsh_meshstage'].pixel_reads(pixels[o:o + SPH2]).items(): got[n] = got.get(n, 0) | mask
+        return got
+
+    def mesh_reads(self):
+        """dmsh_build.py partner_reads for a mesh shader that may be drawn with other pixel shaders later: all of its own outputs whole, and what the known pixel shaders read besides. Where
+        that is past Metal's 32 KB of declared outputs, only what it writes and what they read"""
+        tool, i = self.ns['dmsh_meshstage'], self.mesh
+        if not i or i['kind'] != 'ms': return None
+        vertex, prim = ({n: c for n, c in tool._members(i[k]).items() if isinstance(n, int)} for k in ('vertex', 'primitive'))
+        whole = {n: 0xf for n in (*vertex, *prim, *self.reads)}
+        words = i['max_v'] * (5 + 4 * len(self.reads.keys() - vertex.keys() - prim.keys()) + sum(tool._width(c, 0xf) for c in vertex.values()))
+        words += i['max_p'] * (1 + sum(tool._width(c, 0xf) for c in prim.values()))
+        return whole if 4 * words <= tool.METAL_MAX_SHARED else dict(self.reads)
+
+    def translate(self, key, control, code, out, pixels=b''):
+        """One shader's files into the folder out (made whole or not at all) → its stage's name. ValueError with the reason when it cannot be translated. pixels: see partners"""
         split, ns = self.split, self.ns
+        nvn2 = split.nvn2_ctl(control)
         stage = split.glslc_stage(control, code)
-        if stage not in STAGES or split.nvn2_ctl(control): raise ValueError(f'a {stage} stage of this kind is not translated on the device')
+        if stage == 'rt': raise ValueError('a ray tracing module, which is not translated on the device')
+        if stage not in STAGES: raise ValueError('a stage of an unknown kind')
         if reason := split.check(key, stage, control, code): raise ValueError(reason)
         if split.skey(control, code) != key: raise ValueError('its bytes differ from its key')
         name = stage + '_live.bin'
@@ -147,11 +195,13 @@ class Shaders:
             folder = Path(tempfile.mkdtemp(prefix='stage_', dir=self.work))
             ready = folder / 'out'; ready.mkdir()
             ns['loc'][key], ns['pc_of'][key] = (name, 0), '/live'
-            facts = {**control_facts(stage, control), **self.manual.get(key, {})}
+            facts = {**control_facts(stage, control, nvn2), **self.manual.get(key, {})}
             if facts: ns['FACTS'][key] = facts
             ns['STAGE_DIR']['mac'] = str(ready); ns['w'] = str(folder)
             try:
                 job, c1 = ns['job_for'](key, name, record, str(folder))
+                self.reads, self.mesh = self.partners(pixels) if nvn2 else {}, job.get('mesh_stage')
+                if self.reads: ns['PAIRS'][key] = {'live'}
                 (folder / 'job.json').write_text(json.dumps([job]))
                 r = ns['dmsh_pch'].spawn_run([ns['XLATE'], folder / 'job.json', folder], capture_output=True, text=True)
                 if not (folder / f'{key}.spv').is_file(): raise ValueError(f'translation failed: {r.stderr.strip()[:300] or r.returncode}')
@@ -165,20 +215,21 @@ class Shaders:
                 except OSError:
                     if not (out / f'{key}_b.json').is_file(): raise
             finally:
-                for t in ('loc', 'pc_of', 'FACTS'): ns[t].pop(key, None)
+                for t in ('loc', 'pc_of', 'FACTS', 'PAIRS'): ns[t].pop(key, None)
                 shutil.rmtree(folder, ignore_errors=True)
         return split.STAGE_NAME[stage]
 
 
 def request(shaders, cache, folder, key):
-    """The engine's request (nvn_live.inc: the files control and code in a folder) answered with result.json beside them → 0, or 1 with the reason on stderr"""
+    """The engine's request (nvn_live.inc: the files control and code in a folder, and pixels where it knows some) answered with result.json beside them → 0, or 1 with the reason on stderr"""
     folder = Path(folder)
     try:
         out = Path(cache) / 'source' / shaders.chain / key
         known = out / 'stage'
         stage = known.read_text() if known.is_file() else ''
         if stage not in shaders.split.STAGE_NAME.values():   # none, or one cut short
-            stage = shaders.translate(key, (folder / 'control').read_bytes(), (folder / 'code').read_bytes(), out)
+            pixels = folder / 'pixels'
+            stage = shaders.translate(key, (folder / 'control').read_bytes(), (folder / 'code').read_bytes(), out, pixels.read_bytes() if pixels.is_file() else b'')
             known.write_text(stage)
         (folder / 'result.json').write_text(json.dumps({'stage': stage, 'directory': str(out)}))
         return 0

@@ -191,6 +191,23 @@ static __attribute__((unused)) NvProg *rtp_restore(uint64_t serial) {
     return object;
 }
 
+// The packer links a game's modules into one library (dmsh_rt.py), which a live translation cannot make. Where shaders are translated as the game runs and there is no such library, a ray tracing
+// program exists without one (library nil): the game goes on, and dispatch_rays skips what it would trace
+static int rtp_absent(void) {
+#if TARGET_OS_OSX
+    static int absent = -1;
+    if (absent >= 0) return absent;
+    live_configure();
+    if (!g_live_shaders) return absent = 0;
+    shmap_read_once();
+    for (NSString *name in @[@"rt_library_b_index", @"rt_library_b"]) if (g_msl_dir && msl_data([NSString stringWithFormat:@"%@/%@.json", g_msl_dir, name])) return absent = 0;
+    MLOG("[RED] ray tracing: there is no library of this game's modules and none is made on the device; its ray dispatches are skipped");
+    return absent = 1;
+#else
+    return 0;
+#endif
+}
+
 int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
                        uint32_t traceDepth, uint32_t callableDepth, uint32_t flags) {
     @autoreleasepool {
@@ -198,6 +215,14 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
         return rtp_error("initialization requires a fresh program");
     if (count <= 0 || !modules) return rtp_error("initialization requires a nonempty module array");
     if ((uint64_t)count > (UINT64_MAX - (uintptr_t)modules) / sizeof *modules) return rtp_error("module descriptor array overflows its address range");
+    if (rtp_absent()) {
+        NvProg *object = [NvProg new]; object->raytracing = [NvRayProgram new];
+        uint64_t serial = nvn_new_serial(); object->raytracing->tag = serial;
+        if (!g_rtp_recipes) g_rtp_recipes = [NSMutableDictionary dictionary];
+        g_rtp_recipes[@(serial)] = object->raytracing;
+        prog_serial_put(serial, object); program->serial = serial; program->nstage = 0;
+        return 1;
+    }
     if (traceDepth != 1 || callableDepth || flags) return rtp_error("unsupported trace/callable depth or flags (%u/%u/%#x)", traceDepth, callableDepth, flags);
     NvRayLibrary *library = nil; NSString *libraryName = nil;
     NSMutableArray *snapshots = [NSMutableArray array]; NSMutableSet<NSNumber *> *asSlots = [NSMutableSet set];
@@ -254,6 +279,7 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
 void mtl_rt_group_handle(const prog_t *program, const int32_t indices[3], void *out16) {
     if (!program || !indices || !out16 || !program->serial) MDIE("[RED] shader-group handle requires an initialized RT program and output");
     NvProg *object = serial_get(program->serial); NvRayProgram *rt = [object isKindOfClass:NvProg.class] ? object->raytracing : nil;
+    if (rtp_absent()) { memset(out16, 0, 16); return; }   // a record no dispatch reads
     if (!rt || indices[0] < 0 || (NSUInteger)indices[0] >= rt->modules.count || indices[1] != -1 || indices[2] != -1)
         MDIE("[RED] unsupported RT shader-group tuple or program");
     NSArray *entries = rt->modules[(NSUInteger)indices[0]][@"entries"]; NSDictionary *primary = nil;

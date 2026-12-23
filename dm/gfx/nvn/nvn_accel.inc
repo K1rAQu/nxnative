@@ -355,8 +355,14 @@ static MTLAccelerationStructureDescriptor *as_descriptor(const nvn_as_build *b, 
     if(mtl3) { MTLPrimitiveAccelerationStructureDescriptor *d=[MTLPrimitiveAccelerationStructureDescriptor descriptor]; d.usage=usage; d.geometryDescriptors=geometries; return d; }
     MTL4PrimitiveAccelerationStructureDescriptor *d=[MTL4PrimitiveAccelerationStructureDescriptor new]; d.usage=usage; d.geometryDescriptors=geometries; return d;
 }
+// A device without acceleration structures (a Vulkan driver without ray queries under Machlator): the game gets sizes to allocate, nothing is built, copied or bound, and its shaders find no scene
+static int as_off(void) {
+    static int off=-1;
+    if(off<0 && (off=!g_dev.supportsRaytracing))MLOG("[RED] this Metal device does not support acceleration structures: the game runs without them");
+    return off;
+}
 void mtl_as_sizes(const nvn_as_build *b,uint64_t *storage,uint64_t *scratch,uint64_t *update) { @autoreleasepool {
-    mtl_init(); if(!g_dev.supportsRaytracing)MDIE("[RED] this Metal device does not support acceleration structures");
+    mtl_init(); if(as_off()) { if(storage)*storage=0x400;if(scratch)*scratch=0x400;if(update)*update=0x400;return; }
     MTLAccelerationStructureSizes s=[g_dev accelerationStructureSizesWithDescriptor:as_descriptor(b,0,0,NULL,NULL)];
     uint64_t meta=as_meta_layout(b,NULL,NULL);
     if(storage)*storage=MAX(s.accelerationStructureSize,meta);if(scratch)*scratch=s.buildScratchBufferSize;if(update)*update=s.refitScratchBufferSize;
@@ -449,6 +455,7 @@ static void as_mtl3_exec(void (^encode)(id<MTLAccelerationStructureCommandEncode
     g_last_end_relaxed=0;
 }
 static void as_exec_build(const p_as_build *p) {
+    if(as_off())return;
     for(uint64_t i=0;i<p->count;i++) {
         const nvn_as_build *b=&p->builds[i];as_validate(b);
         blit_raw(); // land inline updates before input conversion or AS build
@@ -526,6 +533,7 @@ static void as_exec_build(const p_as_build *p) {
     }
 }
 static void as_exec_copy(const p_as_copy *p) {
+    if(as_off())return;
     NvAccel *source=as_find(p->source);if(!source)MDIE("[RED] AS copy source %#llx was not built",(unsigned long long)p->source);
     uint64_t guest_size=source.guestSize, metal_size=source.object.size;
     if(p->mode) {
@@ -570,6 +578,7 @@ static void as_exec_copy(const p_as_copy *p) {
     }
 }
 static void as_exec_bind(const p_bind_as *p) {
+    if(as_off())return;
     if(p->stage>=9 || p->index>=32)MDIE("[RED] invalid acceleration-structure binding stage %u slot %u",p->stage,p->index);
     if(S.acceleration[p->stage][p->index]!=p->address) {
         S.acceleration[p->stage][p->index]=p->address;
