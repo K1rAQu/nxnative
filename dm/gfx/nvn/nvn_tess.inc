@@ -10,10 +10,15 @@
 //      levels and an outer ring stitched to each edge's own points, as a hardware tessellator) and appends one entry per
 //      two triangles to a list whose count feeds an indirect draw;
 //   4. the domain shader is the vertex function of that draw (dmsh_tess.py domain), with the game's own fragment shader
-//      and render state: it evaluates each vertex at the point the list names (dmsh_tess.TESS_MSL dm_tvert: edges
+//      and render state: it evaluates each vertex at the point named for it (dmsh_tess.TESS_MSL dm_tpoint: edges
 //      subdivided by their own factor, so shared edges match; no folded or overlapping triangles).
+//      The kernel also writes which point each corner is (dm_tcodes, a number the domain shader turns into (u, v, w) with dm_tpoint) and the draw's
+//      index list (dm_tshare: a corner that is a point of the patch listed before is named by that one), so the domain shader does not walk the
+//      layout for every vertex and the GPU's vertex cache runs it about once a triangle, not three times. Machlator, 2026-12-24: Elden Ring's water
+//      spent 2 x 33 ms of a frame there on an Adreno 840; the walk was 85 % of the shader, and there are 2.9 times fewer runs with a cache of 32
+//      vertices over random patches. DM_NVN_TESS_SHARE=0: every corner by itself.
 //   DM_NVN_TESS_LEVEL=N gives every patch level N instead of its hull's (A/B, diagnostics).
-//   The list holds at most DM_NVN_TESS_BUDGET entries per draw (default 2M); patches past it are dropped and counted.
+//   The list holds at most DM_NVN_TESS_BUDGET entries per draw (default 1M); patches past it are dropped and counted.
 // Instances: each instance's control points are captured as their own records and its patches numbered after the
 // previous instance's (the hull and domain shaders of this library use gl_PrimitiveID only to address their outputs).
 // An indirect draw's arguments are read on the CPU once the GPU work that writes them is done (geo_indirect_args), as
@@ -25,7 +30,8 @@ enum { TESS_CP_SLOTS = 33, TESS_PATCH_SLOTS = 32 };   // dmsh_tess.py CP_SLOTS /
 static uint64_t g_tess_buf, g_tess_info;
 static uint32_t g_tess_count;   // the draw's vertex bound (6 per list entry); the count drawn is the expansion kernel's
 static uint64_t g_tess_draws, g_tess_patches, g_tess_refused;
-static uint64_t g_tess_ind;   // the draw's MTLDrawPrimitivesIndirectArguments (vertex count written by the expansion kernel)
+static uint64_t g_tess_ix, g_tess_ixlen;   // the draw's index list, six 32-bit indices an entry
+static uint64_t g_tess_ind;   // the draw's MTLDrawIndexedPrimitivesIndirectArguments (index count written by the expansion kernel)
 // The expansion kernel. The dm_t* functions are dmsh_tess.TESS_MSL verbatim (the domain shaders evaluate the same layout; generated text, keep in sync).
 static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "using namespace metal;\n"
@@ -43,6 +49,33 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "    return hi ? 1.0f - p : p;\n"
 "}\n"
 "static inline bool dm_ttri(uint md) { return (md & 1u) != 0u; }\n"
+"// A triangle domain's point on the side of corner x towards corner y (z the third) of ring r, at the inside level's point k\n"
+"// (r <= k <= n - r): weights (x, y, z) = (1 - p_k - p_r / 3, p_k - p_r / 3, 2 p_r / 3); a ring's corners by one expression\n"
+"static inline float3 dm_tring(uint x, uint r, uint k, uint n, float l, uint sp) {\n"
+"    float3 w;\n"
+"    if (2u * r == n) return float3(1.0f / 3.0f);\n"
+"    float pr = dm_tpos(r, n, l, sp), q = 2.0f * pr / 3.0f;\n"
+"    if (k == r || k == n - r) { uint c = k == r ? x : (x + 1u) % 3u; w = float3(q); w[c] = 1.0f - 2.0f * q; return w; }\n"
+"    float pk = dm_tpos(k, n, l, sp);\n"
+"    w[x] = 1.0f - pk - pr / 3.0f; w[(x + 1u) % 3u] = pk - pr / 3.0f; w[(x + 2u) % 3u] = q;\n"
+"    return w;\n"
+"}\n"
+"// The point a corner's code names (dm_tcodes writes it): bits 30-31 its kind. 0: position i (bits 0-6) of the first inside level and j (bits 8-14) of the second\n"
+"// (quads); 1: point i of the edge of side s (bits 8-9); 2: point k (bits 0-6) of ring r (bits 8-14) on the side of corner x (bits 16-17) (triangles);\n"
+"// 3: a corner of a patch that is not subdivided (quads: u bit 0, v bit 1; triangles: its number). What the domain shader runs for each of its vertices\n"
+"static inline float3 dm_tpoint(uint q, device const half* L, float lmax, uint md) {\n"
+"    uint sp = dm_tsp(md), kind = q >> 30, i = q & 127u, j = q >> 8 & 127u; bool tri = dm_ttri(md);\n"
+"    if (kind == 3u) { if (!tri) return float3(float(i & 1u), float(i >> 1 & 1u), 0.0f); float3 w = float3(0.0f); w[i] = 1.0f; return w; }\n"
+"    if (kind == 1u) {\n"
+"        uint s = j & 3u; float le = dm_tl(L[tri ? (s + 1u) % 3u : (s + 1u) & 3u], lmax, sp), p = dm_tpos(i, dm_tn(le, sp), le, sp);\n"
+"        if (tri) { uint x = (s + 2u) % 3u; float3 w = float3(0.0f); w[x] = 1.0f - p; w[(x + 1u) % 3u] = p; return w; }\n"
+"        return s == 0u ? float3(p, 0.0f, 0.0f) : s == 1u ? float3(1.0f, p, 0.0f) : s == 2u ? float3(p, 1.0f, 0.0f) : float3(0.0f, p, 0.0f);\n"
+"    }\n"
+"    float lu = dm_tl(L[4], lmax, sp); uint nu = dm_tni(lu, sp); lu = dm_tli(lu, sp);\n"
+"    if (tri) return dm_tring(q >> 16 & 3u, j, i, nu, lu, sp);\n"
+"    float lv = dm_tl(L[5], lmax, sp); uint nv = dm_tni(lv, sp); lv = dm_tli(lv, sp);\n"
+"    return float3(dm_tpos(i, nu, lu, sp), dm_tpos(j, nv, lv, sp), 0.0f);\n"
+"}\n"
 "static inline bool dm_tcull(device const half* L, uint md) { return !(float(L[0]) > 0.0f && float(L[1]) > 0.0f && float(L[2]) > 0.0f && (dm_ttri(md) || float(L[3]) > 0.0f)); }\n"
 "static inline bool dm_tones(device const half* L, float lmax, uint md) {\n"
 "    uint sp = dm_tsp(md), m = dm_ttri(md) ? 0x17u : 0x3fu;\n"
@@ -77,88 +110,144 @@ static const char *k_tess_msl = "#include <metal_stdlib>\n"
 "    else if (stepA) { out = kk == 1u; idx = kk == 1u ? i + 1u : j; }\n"
 "    else { out = false; idx = kk == 1u ? j + 1u : j; }\n"
 "}\n"
-"// A triangle domain's point on the side of corner x towards corner y (z the third) of ring r, at the inside level's point k\n"
-"// (r <= k <= n - r): weights (x, y, z) = (1 - p_k - p_r / 3, p_k - p_r / 3, 2 p_r / 3); a ring's corners by one expression\n"
-"static inline float3 dm_tring(uint x, uint r, uint k, uint n, float l, uint sp) {\n"
-"    float3 w;\n"
-"    if (2u * r == n) return float3(1.0f / 3.0f);\n"
-"    float pr = dm_tpos(r, n, l, sp), q = 2.0f * pr / 3.0f;\n"
-"    if (k == r || k == n - r) { uint c = k == r ? x : (x + 1u) % 3u; w = float3(q); w[c] = 1.0f - 2.0f * q; return w; }\n"
-"    float pk = dm_tpos(k, n, l, sp);\n"
-"    w[x] = 1.0f - pk - pr / 3.0f; w[(x + 1u) % 3u] = pk - pr / 3.0f; w[(x + 2u) % 3u] = q;\n"
-"    return w;\n"
+"// Which listed corner each of an entry's six is (dm_tess_expand): a vertex is named by the first corner that is the same point of the patch, so the draw's\n"
+"// index list lets the GPU run the domain shader once for it instead of once a corner. Same strips, in the order dm_tcodes walks them.\n"
+"// Corner kk of triangle t of the strip that starts at entry r0\n"
+"static inline uint dm_tat(uint r0, uint t, uint kk, uint md) { return (r0 + t / 2u) * 6u + (t & 1u) * 3u + ((md & 8u) != 0u && kk != 0u ? 3u - kk : kk); }\n"
+"// Points i (> 0) of a strip's outer and inner chain: the middle corner of the triangle that steps to them (dm_tzpos, and its counterpart for the inner steps)\n"
+"static inline uint dm_tsout(uint r0, uint i, uint a, uint b, uint md) { return dm_tat(r0, dm_tzpos(i - 1u, a, b), 1u, md); }\n"
+"static inline uint dm_tsin(uint r0, uint i, uint a, uint b, uint md) { return dm_tat(r0, i - 1u + min(a, (a * (2u * i - 1u) + b) / (2u * b)), 1u, md); }\n"
+"struct dm_tstrip { uint r0, a, b, o0, i0; };   // o0, i0: the corners its chains start with\n"
+"static inline dm_tstrip dm_tfirst(uint r0, uint md) { dm_tstrip s; s.r0 = r0; s.a = 0u; s.b = 0u; s.o0 = dm_tat(r0, 0u, 0u, md); s.i0 = dm_tat(r0, 0u, 2u, md); return s; }\n"
+"static inline dm_tstrip dm_tnext(dm_tstrip s, uint c, uint md) {   // the next side's strip starts where this one's chains end\n"
+"    dm_tstrip n = s; n.o0 = dm_tsout(s.r0, s.a, s.a, s.b, md); if (s.b != 0u) n.i0 = dm_tsin(s.r0, s.b, s.a, s.b, md); n.r0 = s.r0 + c; return n;\n"
 "}\n"
-"static inline float3 dm_tvert(uint e, uint k, device const half* L, float lmax, uint md) {\n"
-"    uint sp = dm_tsp(md), kk = k % 3u;\n"
-"    if ((md & 8u) != 0u && kk != 0u) kk = 3u - kk;\n"
-"    if (dm_tones(L, lmax, md)) {\n"
-"        if (dm_ttri(md)) { uint c = k < 3u ? (kk + 2u) % 3u : 2u; float3 w = float3(0.0f); w[c] = 1.0f; return w; }\n"
-"        uint2 d = k < 3u ? (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 0u) : uint2(1u, 1u)) : (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 1u) : uint2(0u, 1u));\n"
-"        return float3(float2(d), 0.0f);\n"
-"    }\n"
-"    bool out; uint idx;\n"
-"    if (dm_ttri(md)) {\n"
-"        // corners in (u, v): u (1, 0), v (0, 1), w (0, 0); counter-clockwise w -> u -> v. Side s runs from corner x = (s + 2) % 3 to (s + 3) % 3:\n"
-"        // s 0: w -> u (v = 0, L[1]), 1: u -> v (w = 0, L[2]), 2: v -> w (u = 0, L[0])\n"
-"        float li = dm_tl(L[4], lmax, sp), le; uint n = dm_tni(li, sp);\n"
-"        li = dm_tli(li, sp); uint r = e, s = 0u, ring = 0u, a = 0u, b = 0u;\n"
-"        for (; s < 3u; s++) { a = dm_tedge(L, (s + 1u) % 3u, lmax, sp, le); b = n - 2u; uint c = (a + b + 1u) / 2u; if (r < c) break; r -= c; }\n"
-"        if (s == 3u) {\n"
-"            for (ring = 1u; 2u * ring + 2u <= n; ring++) { uint c = n - 2u * ring - 1u; if (r < 3u * c) { s = r / c; r -= s * c; a = n - 2u * ring; b = a - 2u; break; } r -= 3u * c; }\n"
-"            if (2u * ring + 2u > n) {   // the middle triangle (odd n): ring (n - 1) / 2's corners\n"
-"                if (k >= 3u) return dm_tring(2u, ring, ring, n, li, sp);\n"
-"                return dm_tring((kk + 2u) % 3u, ring, ring, n, li, sp);\n"
-"            }\n"
+"struct dm_tsix { uint c[6]; };   // an entry's six corners\n"
+"static inline void dm_tshare(uint e, device const half* L, float lmax, uint md, thread dm_tsix& o) {\n"
+"    uint sp = dm_tsp(md), p1 = (md & 8u) != 0u ? 2u : 1u, p2 = 3u - p1, me = e * 6u; bool tri = dm_ttri(md); float le;\n"
+"    for (uint k = 0u; k < 6u; k++) o.c[k] = me + k;\n"
+"    if (dm_tones(L, lmax, md)) { if (tri) o.c[3] = o.c[4] = o.c[5] = me; else { o.c[3] = me; o.c[3u + p1] = me + p2; } return; }\n"
+"    uint nu = dm_tni(dm_tl(L[4], lmax, sp), sp), nv = tri ? nu : dm_tni(dm_tl(L[5], lmax, sp), sp), sides = tri ? 3u : 4u, r = e, s = 0u;\n"
+"    dm_tstrip t = dm_tfirst(0u, md), f = t;\n"
+"    if (!tri) {\n"
+"        uint w = nu - 2u, cells = w * (nv - 2u);\n"
+"        if (e < cells) {   // a cell of the inside: its left corners are the right ones of the cell before it\n"
+"            if (e % w != 0u) { o.c[0] = me - 6u + p1; o.c[3u + p2] = me - 6u + p2; }\n"
+"            o.c[3] = o.c[0]; o.c[3u + p1] = me + p2; return;\n"
 "        }\n"
-"        uint x = (s + 2u) % 3u;\n"
-"        dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, b, out, idx);\n"
-"        if (out && ring == 0u) { float t = dm_tpos(idx, a, le, sp); float3 w = float3(0.0f); w[x] = 1.0f - t; w[(x + 1u) % 3u] = t; return w; }\n"
-"        return out ? dm_tring(x, ring, ring + idx, n, li, sp) : dm_tring(x, ring + 1u, ring + 1u + idx, n, li, sp);\n"
+"        r -= cells; t = f = dm_tfirst(cells, md);\n"
 "    }\n"
-"    float lu = dm_tl(L[4], lmax, sp), lv = dm_tl(L[5], lmax, sp);\n"
-"    uint nu = dm_tni(lu, sp), nv = dm_tni(lv, sp), ic = (nu - 2u) * (nv - 2u);\n"
-"    lu = dm_tli(lu, sp); lv = dm_tli(lv, sp);\n"
-"    if (e < ic) {\n"
-"        uint ci = e % (nu - 2u), cj = e / (nu - 2u);\n"
-"        uint2 d = k < 3u ? (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 0u) : uint2(1u, 1u)) : (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 1u) : uint2(0u, 1u));\n"
-"        return float3(dm_tpos(1u + ci + d.x, nu, lu, sp), dm_tpos(1u + cj + d.y, nv, lv, sp), 0.0f);\n"
+"    for (; s < sides; s++) {\n"
+"        t.a = dm_tedge(L, (s + 1u) % sides, lmax, sp, le); t.b = ((s & 1u) != 0u ? nv : nu) - 2u;\n"
+"        uint c = (t.a + t.b + 1u) / 2u;\n"
+"        if (r < c) break;\n"
+"        r -= c; t = dm_tnext(t, c, md);\n"
 "    }\n"
-"    uint r = e - ic, s = 0u, a = 2u, n = 2u; float le = 2.0f;\n"
-"    for (; s < 4u; s++) {\n"
-"        a = dm_tedge(L, (s + 1u) & 3u, lmax, sp, le); n = (s & 1u) != 0u ? nv : nu;\n"
-"        uint c = (a + n - 1u) / 2u;\n"
+"    if (s == sides) {\n"
+"        if (!tri) return;   // not reached\n"
+"        uint ring = 1u, c = 0u;\n"
+"        for (; 2u * ring + 2u <= nu; ring++) {\n"
+"            c = nu - 2u * ring - 1u;\n"
+"            if (r < 3u * c) break;\n"
+"            r -= 3u * c; t.r0 += 3u * c;\n"
+"        }\n"
+"        bool middle = 2u * ring + 2u > nu;   // its corners are the ones the strips around it start their inner chain with\n"
+"        if (middle && ring == 1u) t = dm_tfirst(0u, md);\n"
+"        else { if (middle) { ring--; c = nu - 2u * ring - 1u; t.r0 -= 3u * c; } t = dm_tfirst(t.r0, md); t.a = nu - 2u * ring; t.b = t.a - 2u; }\n"
+"        f = t;\n"
+"        if (middle) {\n"
+"            for (s = 0u; s < 3u; s++) {\n"
+"                o.c[s == 0u ? 0u : s == 1u ? p1 : p2] = t.i0;\n"
+"                if (ring == 1u && nu == 3u) { t.a = dm_tedge(L, (s + 1u) % 3u, lmax, sp, le); t.b = nu - 2u; c = (t.a + t.b + 1u) / 2u; }\n"
+"                t = dm_tnext(t, c, md);\n"
+"            }\n"
+"            o.c[3] = o.c[4] = o.c[5] = o.c[0]; return;\n"
+"        }\n"
+"        for (s = 0u; r >= c; s++) { r -= c; t = dm_tnext(t, c, md); }\n"
+"    }\n"
+"    bool last = s + 1u == sides;   // the last side ends where the first one started\n"
+"    for (uint h = 0u; h < 2u; h++) {\n"
+"        uint x = 2u * r + h, q[3] = {t.o0, t.o0, t.o0};\n"
+"        if (x < t.a + t.b) {\n"
+"            uint lo = 0u, hi = t.a;\n"
+"            while (lo < hi) { uint m = (lo + hi) / 2u; if (dm_tzpos(m, t.a, t.b) < x) lo = m + 1u; else hi = m; }\n"
+"            uint i = lo, j = x - i; bool stepA = i < t.a && dm_tzpos(i, t.a, t.b) == x;\n"
+"            if (i != 0u) q[0] = last && i == t.a ? f.o0 : dm_tsout(t.r0, i, t.a, t.b, md);\n"
+"            if (stepA) q[1] = last && i + 1u == t.a ? f.o0 : dm_tsout(t.r0, i + 1u, t.a, t.b, md);\n"
+"            else q[1] = last && j + 1u == t.b ? f.i0 : dm_tsin(t.r0, j + 1u, t.a, t.b, md);\n"
+"            q[2] = j == 0u ? t.i0 : last && j == t.b ? f.i0 : dm_tsin(t.r0, j, t.a, t.b, md);\n"
+"        }\n"
+"        o.c[h * 3u] = q[0]; o.c[h * 3u + p1] = q[1]; o.c[h * 3u + p2] = q[2];\n"
+"    }\n"
+"}\n"
+"// The six corners of an entry as dm_tpoint's codes: the walk of the layout, once for all six\n"
+"static inline uint dm_tqring(uint x, uint r, uint k) { return 2u << 30 | x << 16 | r << 8 | k; }\n"
+"static inline uint dm_tqcell(uint i, uint j) { return j << 8 | i; }\n"
+"static inline void dm_tcodes(uint e, device const half* L, float lmax, uint md, thread dm_tsix& o) {\n"
+"    uint sp = dm_tsp(md); bool tri = dm_ttri(md), cw = (md & 8u) != 0u; float le;\n"
+"    bool ones = dm_tones(L, lmax, md);\n"
+"    uint nu = dm_tni(dm_tl(L[4], lmax, sp), sp), nv = tri ? nu : dm_tni(dm_tl(L[5], lmax, sp), sp), ic = tri ? 0u : (nu - 2u) * (nv - 2u);\n"
+"    if (ones || e < ic) {   // two triangles of a square, or a whole patch\n"
+"        uint ci = ones ? 0u : 1u + e % (nu - 2u), cj = ones ? 0u : 1u + e / (nu - 2u);\n"
+"        for (uint k = 0u; k < 6u; k++) {\n"
+"            uint kk = k % 3u; if (cw && kk != 0u) kk = 3u - kk;\n"
+"            uint dx = kk == 0u ? 0u : k < 3u ? 1u : kk == 1u ? 1u : 0u, dy = kk == 0u ? 0u : k < 3u ? kk - 1u : 1u;\n"
+"            o.c[k] = !ones ? dm_tqcell(ci + dx, cj + dy) : tri ? 3u << 30 | (k < 3u ? (kk + 2u) % 3u : 2u) : 3u << 30 | dy << 1 | dx;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"    uint sides = tri ? 3u : 4u, r = e - ic, s = 0u, ring = 0u, a = 0u, b = 0u;\n"
+"    for (; s < sides; s++) {\n"
+"        a = dm_tedge(L, (s + 1u) % sides, lmax, sp, le); b = ((s & 1u) != 0u ? nv : nu) - 2u;\n"
+"        uint c = (a + b + 1u) / 2u;\n"
 "        if (r < c) break;\n"
 "        r -= c;\n"
 "    }\n"
-"    s = min(s, 3u);\n"
-"    dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, n - 2u, out, idx);\n"
-"    if (out) {\n"
-"        float p = dm_tpos(s < 2u ? idx : a - idx, a, le, sp);\n"
-"        return s == 0u ? float3(p, 0.0f, 0.0f) : s == 1u ? float3(1.0f, p, 0.0f) : s == 2u ? float3(p, 1.0f, 0.0f) : float3(0.0f, p, 0.0f);\n"
+"    if (s == sides) {   // triangles: the strips between the rings, then the middle triangle\n"
+"        for (ring = 1u; 2u * ring + 2u <= nu; ring++) { uint c = nu - 2u * ring - 1u; if (r < 3u * c) { s = r / c; r -= s * c; a = nu - 2u * ring; b = a - 2u; break; } r -= 3u * c; }\n"
+"        if (2u * ring + 2u > nu) {\n"
+"            for (uint k = 0u; k < 6u; k++) { uint kk = k % 3u; if (cw && kk != 0u) kk = 3u - kk; o.c[k] = dm_tqring(k >= 3u ? 2u : (kk + 2u) % 3u, ring, ring); }\n"
+"            return;\n"
+"        }\n"
 "    }\n"
-"    return s == 0u ? float3(dm_tpos(1u + idx, nu, lu, sp), dm_tpos(1u, nv, lv, sp), 0.0f) : s == 1u ? float3(dm_tpos(nu - 1u, nu, lu, sp), dm_tpos(1u + idx, nv, lv, sp), 0.0f)\n"
-"         : s == 2u ? float3(dm_tpos(nu - 1u - idx, nu, lu, sp), dm_tpos(nv - 1u, nv, lv, sp), 0.0f) : float3(dm_tpos(1u, nu, lu, sp), dm_tpos(nv - 1u - idx, nv, lv, sp), 0.0f);\n"
+"    uint x = (s + 2u) % 3u;\n"
+"    for (uint k = 0u; k < 6u; k++) {\n"
+"        uint kk = k % 3u, idx; bool out; if (cw && kk != 0u) kk = 3u - kk;\n"
+"        dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, b, out, idx);\n"
+"        if (out && ring == 0u) o.c[k] = 1u << 30 | s << 8 | (tri || s < 2u ? idx : a - idx);\n"
+"        else if (tri) o.c[k] = out ? dm_tqring(x, ring, ring + idx) : dm_tqring(x, ring + 1u, ring + 1u + idx);\n"
+"        else o.c[k] = s == 0u ? dm_tqcell(1u + idx, 1u) : s == 1u ? dm_tqcell(nu - 1u, 1u + idx) : s == 2u ? dm_tqcell(nu - 1u - idx, nv - 1u) : dm_tqcell(1u, nv - 1u - idx);\n"
+"    }\n"
 "}\n"
-"struct dm_targs { atomic_uint vcount; uint icount, vstart, binst; atomic_uint cells; uint cap, np, lmax, md, fix, ginv; };\n"
+"struct dm_targs { atomic_uint vcount; uint icount, vstart, binst; atomic_uint cells; uint cap, np, lmax, md, fix, ginv, share; };\n"
+"struct dm_tixargs { atomic_uint icount; uint inst, istart; int bvert; uint binst; };   // MTLDrawIndexedPrimitivesIndirectArguments\n"
+"// One group a patch: its entries in the list, six corners an entry: each one's point (dm_tpoint) and which corner the draw takes for it (dm_tshare)\n"
 "kernel void dm_tess_expand(device half* lev [[buffer(0)]], device uint* list [[buffer(1)]], device dm_targs& a [[buffer(2)]],\n"
-"    device atomic_uint* st [[buffer(3)]], uint p [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]])\n"
+"    device atomic_uint* st [[buffer(3)]], device uint* points [[buffer(4)]], device uint* ix [[buffer(5)]], device dm_tixargs& xa [[buffer(6)]],\n"
+"    uint p [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], uint tn [[threads_per_threadgroup]])\n"
 "{\n"
 "    threadgroup uint base, cnt;\n"
+"    device half* L = lev + p * 6u; float lmax = float(a.lmax);\n"
 "    if (t == 0) {\n"
-"        device half* L = lev + p * 6u; float lmax = float(a.lmax);\n"
 "        uint c = 0, b = 0;\n"
 "        if (dm_tcull(L, a.md)) atomic_fetch_add_explicit(&st[1], 1u, memory_order_relaxed);\n"
 "        else {\n"
 "            if (a.fix != 0u) for (uint i = 0u; i < 6u; i++) L[i] = half(float(a.fix));\n"
 "            c = dm_tcount(L, lmax, a.md); b = atomic_fetch_add_explicit(&a.cells, c, memory_order_relaxed);\n"
 "            if (b + c > a.cap) { atomic_fetch_add_explicit(&st[2], 1u, memory_order_relaxed); c = 0; }\n"
-"            else { atomic_fetch_add_explicit(&a.vcount, c * 6u, memory_order_relaxed); atomic_fetch_add_explicit(&st[3], c, memory_order_relaxed);\n"
+"            else { atomic_fetch_add_explicit(&a.vcount, c * 6u, memory_order_relaxed); atomic_fetch_add_explicit(&xa.icount, c * 6u, memory_order_relaxed);\n"
+"                atomic_fetch_add_explicit(&st[3], c, memory_order_relaxed);\n"
 "                atomic_fetch_add_explicit(&st[4 + min(dm_tsize(L, lmax, a.md), 64u) / 2u], 1u, memory_order_relaxed); } }\n"
 "        atomic_fetch_add_explicit(&st[0], 1u, memory_order_relaxed);\n"
 "        base = b; cnt = c;\n"
 "    }\n"
-"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
-"    for (uint x = t; x < cnt; x += tn) list[base + x] = (p << 12) | x;\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n"
+"    for (uint x = t; x < cnt; x += tn) {\n"
+"        dm_tsix q, o; dm_tcodes(x, L, lmax, a.md, q);\n"
+"        if (a.share != 0u) dm_tshare(x, L, lmax, a.md, o); else for (uint k = 0u; k < 6u; k++) o.c[k] = x * 6u + k;\n"
+"        list[base + x] = (p << 12) | x;\n"
+"        for (uint k = 0u; k < 6u; k++) { points[(base + x) * 6u + k] = q.c[k]; ix[(base + x) * 6u + k] = base * 6u + o.c[k]; }\n"
+"    }\n"
 "}\n"
 "// A geometry shader after the domain (nvn_geometry.inc geo_prep_gpu): its primitive count (the info block's GeometryCounts.x), the compaction's group count\n"
 "// (the pack job's groups, word 6) and both dispatches' threadgroup counts, from the list's vertex count: 3 vertices a triangle\n"
@@ -220,7 +309,7 @@ static int tess_max(void) {   // DM_NVN_TESS_MAX: highest level used (even, 2..6
     static int n = 0; if (!n) { const char *e = getenv("DM_NVN_TESS_MAX"); n = e ? atoi(e) : 64; n = n < 2 ? 2 : n > 64 ? 64 : n & ~1; } return n;
 }
 static uint32_t tess_budget(void) {
-    static uint32_t n = 0; if (!n) { const char *e = getenv("DM_NVN_TESS_BUDGET"); long v = e ? atol(e) : 2l << 20; n = (uint32_t)(v < 4096 ? 4096 : v > (16l << 20) ? (16l << 20) : v); } return n;
+    static uint32_t n = 0; if (!n) { const char *e = getenv("DM_NVN_TESS_BUDGET"); long v = e ? atol(e) : 1l << 20; n = (uint32_t)(v < 4096 ? 4096 : v > (16l << 20) ? (16l << 20) : v); } return n;
 }
 static id<MTLComputePipelineState> g_tess_kpso, g_tess_gpso, g_tess_ipso; static id<MTLBuffer> g_tess_stats; static int g_tess_kfail;   // gpso: dm_tess_geo, ipso: dm_tess_idx
 static void tess_stats_log(void) {   // the expansion kernel's running totals (read without synchronisation: approximate, diagnostics only)
@@ -232,6 +321,9 @@ static void tess_stats_log(void) {   // the expansion kernel's running totals (r
 }
 static int tess_stages(void) {   // DM_NVN_TESS_STAGES=1 / 2: diagnostic, stop after the vertex capture / the hull kernel (the draw is then skipped)
     static int n = 0; if (!n) { const char *e = getenv("DM_NVN_TESS_STAGES"); n = e ? atoi(e) : 3; if (n < 1 || n > 3) n = 3; } return n;
+}
+static int tess_share(void) {   // DM_NVN_TESS_SHARE=0: every index its own corner, the domain shader runs for every corner of every triangle
+    static int n = -1; if (n < 0) { const char *e = getenv("DM_NVN_TESS_SHARE"); n = !(e && e[0] == '0'); } return n;
 }
 static int tess_level(void) {   // 0: each patch's own levels (default); DM_NVN_TESS_LEVEL=N: level N for every edge and inside of every patch drawn
     static int n = -1;
@@ -357,21 +449,26 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     }
     uint64_t cap_bytes = span * ni * GEO_CAPTURE_WORDS * 4;
     uint64_t cp_bytes = (uint64_t)np * K * TESS_CP_SLOTS * 16, patch_off = cp_bytes, lev_off = patch_off + (uint64_t)np * TESS_PATCH_SLOTS * 16;
-    uint64_t list_off = (lev_off + (uint64_t)np * 12 + 15) & ~15ull, out_bytes = list_off + (uint64_t)lcap * 4;
+    uint64_t out_bytes = (lev_off + (uint64_t)np * 12 + 15) & ~15ull;
     if (!span || cap_bytes > (256u << 20) || out_bytes > (256u << 20) || (uint64_t)ncp * ni > (64u << 20) || !K || K > 32) { free(cpi); tess_refuse(pr, dw, di, "too large"); return; }
-    if (ggs || gpu_idx) geo_big_reset();   // enc_r_begin opens behind MTLStageAll -> MTLStageAll: earlier geometry / GPU-indexed tess draws are done
+    const uint64_t ix_bytes = (uint64_t)lcap * 24;   // the draw's index list; the corners' points are as large, the entry list a sixth of it
+    geo_big_reset();   // enc_r_begin opens behind MTLStageAll -> MTLStageAll: earlier geometry / tessellated draws are done
     id<MTLBuffer> b_cap, b_idx, b_out, b_par, b_ka;
-    size_t o_cap = arena_alloc(gpu_idx ? 512 : 512 + cap_bytes, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_out = arena_alloc(out_bytes, &b_out), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(48, &b_ka);
-    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = gpu_idx ? geo_big_take(cap_bytes) : (g_cap + 512), g_idx = b_idx.gpuAddress + o_idx, g_out = b_out.gpuAddress + o_out, g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka;
+    size_t o_cap = arena_alloc(gpu_idx ? 512 : 512 + cap_bytes, &b_cap), o_idx = arena_alloc((size_t)ncp * ni * 4, &b_idx), o_out = arena_alloc(out_bytes, &b_out), o_par = arena_alloc(64, &b_par), o_ka = arena_alloc(80, &b_ka);
+    uint64_t g_cap = b_cap.gpuAddress + o_cap, g_cap_buf = gpu_idx ? geo_big_take(cap_bytes) : (g_cap + 512), g_idx = b_idx.gpuAddress + o_idx, g_out = b_out.gpuAddress + o_out, g_par = b_par.gpuAddress + o_par, g_ka = b_ka.gpuAddress + o_ka, g_xa = g_ka + 48;
+    uint64_t g_ix = geo_big_take(ix_bytes * 2 + (uint64_t)lcap * 4), g_pts = g_ix + ix_bytes, g_list = g_pts + ix_bytes;   // only the GPU writes and reads these
     if (!gpu_idx) {
         uint32_t *dst = (uint32_t *)((uint8_t *)b_idx.contents + o_idx);   // instance i's control point = its own record block (the capture writes (instance - base) * span + vertex - first)
         for (uint32_t i = 0; i < ni; i++) for (uint32_t c = 0; c < ncp; c++) dst[(size_t)i * ncp + c] = i * (uint32_t)span + cpi[c];
         free(cpi);
     }
-    uint32_t par[16] = {(uint32_t)ps, np, 0, 0, 0, K, (uint32_t)patch_off, 0, (uint32_t)lev_off, (uint32_t)list_off, md, (uint32_t)tess_max()};   // [0..1]: spvIndirectParams; [4..11]: the domain's dm_tinfo[0..1]
+    uint32_t par[16] = {(uint32_t)ps, np, 0, 0, 0, K, (uint32_t)patch_off, 0, (uint32_t)lev_off, 0, md, (uint32_t)tess_max(),
+        (uint32_t)g_list, (uint32_t)(g_list >> 32), (uint32_t)g_pts, (uint32_t)(g_pts >> 32)};   // [0..1]: spvIndirectParams; [4..15]: the domain's dm_tdraw (dmsh_tess.py DRAW_MSL)
     memcpy((uint8_t *)b_par.contents + o_par, par, sizeof par);
-    uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), ggs ? MAX(ggs->geo_invocations, 1u) : 0};   // dm_targs: the draw's indirect arguments (vertex count 0, 1 instance), then the expansion's
+    uint32_t ka[12] = {0, 1, 0, binst, 0, lcap, np, (uint32_t)tess_max(), md, (uint32_t)tess_level(), ggs ? MAX(ggs->geo_invocations, 1u) : 0, (uint32_t)tess_share()};   // dm_targs: the draw's indirect arguments (vertex count 0, 1 instance), then the expansion's
     memcpy((uint8_t *)b_ka.contents + o_ka, ka, sizeof ka);
+    uint32_t xa[5] = {0, 1, 0, 0, binst};   // dm_tixargs: MTLDrawIndexedPrimitivesIndirectArguments, the index count from the kernel
+    memcpy((uint8_t *)b_ka.contents + o_ka + 48, xa, sizeof xa);
     geo_job gj; if (ggs && !geo_prep_gpu(pr, ds, ggs, greader, lcap * 2, binst, &gj)) { tess_refuse(pr, dw, di, "geometry shader after the domain: its job"); return; }
     nvn_geo_capture gc = {g_cap_buf, 0, {gpu_idx ? 0u : lo, gpu_idx ? 0u : (uint32_t)span, binst, ni}, GEO_CAPTURE_WORDS, {0}};
     for (int k = 0; k < GEO_CAPTURE_WORDS; k++) gc.slot[k] = (int16_t)k;
@@ -419,7 +516,8 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     // 3. the expansion kernel: per patch its factors -> entries in the list, the count into the draw's indirect arguments
     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
     enc_c_pso(ce, g_tess_kpso);
-    enc_c_args(ce, g_out + lev_off, 0); enc_c_args(ce, g_out + list_off, 1); enc_c_args(ce, g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
+    enc_c_args(ce, g_out + lev_off, 0); enc_c_args(ce, g_list, 1); enc_c_args(ce, g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
+    enc_c_args(ce, g_pts, 4); enc_c_args(ce, g_ix, 5); enc_c_args(ce, g_xa, 6);
     enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(64, 1, 1));
     if (ggs) {   // the geometry job's counts and threadgroup counts from the list's vertex count
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -449,11 +547,11 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     // 4. the domain shader as the vertex stage of an ordinary draw
     NvProg *raster = pr->tess_raster;
     if (!raster || raster->sh[0] != ds || raster->sh[1] != pr->sh[1]) { raster = [NvProg new]; raster->sh[0] = ds; raster->sh[1] = pr->sh[1]; pr->tess_raster = raster; }
-    g_geo_program = raster; g_tess_buf = g_out; g_tess_info = g_par + 16; g_tess_count = lcap * 6; g_tess_ind = g_ka;
+    g_geo_program = raster; g_tess_buf = g_out; g_tess_info = g_par + 16; g_tess_count = lcap * 6; g_tess_ind = g_xa; g_tess_ix = g_ix; g_tess_ixlen = ix_bytes;
     args_dirty_all();
     p_draw synthetic = {.prim = 4, .first = 0, .count = (int32_t)g_tess_count, .instances = 1, .base_instance = (int32_t)binst};
     draw(&synthetic, NULL);
-    g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = 0; args_dirty_all();
+    g_geo_program = nil; g_tess_buf = g_tess_info = 0; g_tess_count = 0; g_tess_ind = g_tess_ix = g_tess_ixlen = 0; args_dirty_all();
     g_tess_draws++; g_tess_patches += np;
     static int once; if (once++ < 4) MLOG("tessellation (frame %lu): vertex %s hull %s domain %s fragment %s, %u patches (%u per instance x %u) of %d control points (%u out), %s %s%s, max level %d%s, %s",
         (unsigned long)atomic_load(&g_cur_frame), vs->key, hs->key, ds->key, pr->sh[1] ? pr->sh[1]->key : "-", np, np1, ni, ps, K, md & 1 ? "triangles" : "quads", (const char *[]){"equal", "fractional_odd", "fractional_even", "?"}[md >> 1 & 3],

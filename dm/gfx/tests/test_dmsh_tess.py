@@ -16,14 +16,18 @@ sys.path.insert(0, str(GFX / 'tools'))
 import dmsh_tess   # noqa: E402
 
 HEAD = '#include <metal_stdlib>\nusing namespace metal;\n'
-# Test kernels: every triangle of a patch in mode md (dm_tcount entries of 6 vertices, at most 4096 entries a patch) and the cull decision
+# Test kernels: every triangle of a patch in mode md as a draw makes it (dm_tcount entries of 6 indices, at most 4096 entries a patch: the corner dm_tshare names,
+# at the point of its code) and the cull decision
 TEST_KERNELS = r'''
 kernel void t_tris(device const half* lev [[buffer(0)]], device float4* out [[buffer(1)]], device uint* cnt [[buffer(2)]],
     constant float& lmax [[buffer(3)]], constant uint& md [[buffer(4)]], uint p [[thread_position_in_grid]])
 {
     device const half* L = lev + p * 6u;
     uint c = dm_tcount(L, lmax, md); cnt[p] = c;
-    for (uint e = 0; e < c && e < 4096u; e++) for (uint k = 0; k < 6u; k++) out[p * 24576u + e * 6u + k] = float4(dm_tvert(e, k, L, lmax, md), 0.0f);
+    for (uint e = 0; e < c && e < 4096u; e++) {
+        dm_tsix o, q; dm_tshare(e, L, lmax, md, o);
+        for (uint k = 0; k < 6u; k++) { dm_tcodes(o.c[k] / 6u, L, lmax, md, q); out[p * 24576u + e * 6u + k] = float4(dm_tpoint(q.c[o.c[k] % 6u], L, lmax, md), 0.0f); }
+    }
 }
 kernel void t_cull(device const half* lev [[buffer(0)]], device uint* out [[buffer(1)]], constant uint& md [[buffer(2)]], uint p [[thread_position_in_grid]]) { out[p] = dm_tcull(lev + p * 6u, md) ? 1u : 0u; }
 '''
@@ -106,7 +110,7 @@ class TessText(unittest.TestCase):
 
     def test_kernel_and_helpers_are_there(self):
         k = host_kernel()
-        for name in ('kernel void dm_tess_expand', 'dm_tcount', 'dm_tvert', 'dm_tcull'):
+        for name in ('kernel void dm_tess_expand', 'dm_tcount', 'dm_tcodes', 'dm_tshare', 'dm_tcull'):
             self.assertIn(name, k)
 
     def test_domain_without_patch_attributes_uses_generated_coordinates(self):
@@ -131,10 +135,59 @@ struct main0_out
         self.assertEqual(facts['mode'], 'quads')
         self.assertEqual(facts['md'], 0)
         self.assertEqual(facts['md_mask'], 0x1f)
-        self.assertIn('float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);', rewritten)
+        self.assertIn('float3 gl_TessCoord = dm_tpoint(dm_ti.points[dm_vid], dm_lev, float(dm_ti.b.w), dm_ti.b.z);', rewritten)
         self.assertIn('out.gl_Position = float4(gl_TessCoord, 1.0);', rewritten)
         self.assertNotIn('[[position_in_patch]]', rewritten)
         self.assertNotIn('patchIn', rewritten)
+
+
+    def domain_with_control_points(self, body):
+        # two control point inputs (locations 0 and 3), as SPIRV-Cross writes a domain shader that reads them
+        src = HEAD + '''
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+struct main0_in
+{
+    float4 m_7 [[attribute(0)]];
+    int4 m_9 [[attribute(1)]];
+};
+
+struct main0_patchIn
+{
+    patch_control_point<main0_in> gl_in;
+};
+
+[[ patch(triangle, 3) ]] vertex main0_out main0(main0_patchIn patchIn [[stage_in]], float3 gl_TessCoord [[position_in_patch]])
+{
+    main0_out out;
+''' + body + '''
+    return out;
+}
+'''
+        words = [0x07230203, 0x10000, 0, 16, 0]
+        for var, loc in ((7, 0), (9, 3)):
+            words += [4 << 16 | 71, var, 30, loc, 4 << 16 | 59, 1, var, 1]
+        with tempfile.TemporaryDirectory() as scratch:
+            spv = Path(scratch, 'domain.spv')
+            spv.write_bytes(struct.pack(f'<{len(words)}I', *words))
+            return dmsh_tess.domain(src, spv, {'mode': 'triangles', 'spacing': 'equal', 'winding': 'ccw'})[0]
+
+    def test_named_control_points_are_read_one_by_one(self):
+        out = self.domain_with_control_points('    out.gl_Position = patchIn.gl_in[2u].m_7 + float4(patchIn.gl_in[0].m_9) + patchIn.gl_in[2147483648u].m_7;')
+        self.assertIn('float4 dm_c2_m_7 = 2u < dm_ncp ? dm_cp[66u] : float4(0);', out)
+        self.assertIn('int4 dm_c0_m_9 = 0u < dm_ncp ? as_type<int4>(dm_cp[3u]) : int4(0);', out)
+        self.assertIn('float4 dm_c2147483648_m_7 = float4(0);', out)   # past the patch: zero, as Maxwell reads it
+        self.assertIn('out.gl_Position = dm_c2_m_7 + float4(dm_c0_m_9) + dm_c2147483648_m_7;', out)
+        self.assertNotIn('patchIn', out)
+        self.assertNotIn('dm_cps', out)
+
+    def test_computed_control_points_keep_the_array(self):
+        out = self.domain_with_control_points('    out.gl_Position = patchIn.gl_in[uint(gl_TessCoord.x)].m_7 + patchIn.gl_in[1u].m_7;')
+        self.assertIn('patchIn.gl_in.e[dm_i].m_9 = as_type<int4>(dm_cp[dm_i * 33u + 3u]);', out)
+        self.assertIn('patchIn.gl_in[uint(gl_TessCoord.x)].m_7 + patchIn.gl_in[1u].m_7', out)
 
 
 @unittest.skipUnless(os.environ.get('DM_TEST_TESS'), 'set DM_TEST_TESS to the t_tess executable (make check_t_tess)')

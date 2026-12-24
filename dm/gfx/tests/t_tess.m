@@ -1,6 +1,6 @@
 // Tessellation (nvn_tess.inc, dmsh_tess.py): the layout and the expansion kernel on the GPU, from the shipped MSL.
 // test_dmsh_tess.py --fixture <dir> writes <dir>/tess_test.metal: the host's expansion kernel text (k_tess_msl, which starts with
-// dmsh_tess.TESS_MSL, the domain prologue's helpers) plus two test kernels that run dm_tcount / dm_tvert / dm_tcull. Every
+// dmsh_tess.TESS_MSL, the domain prologue's helpers) plus two test kernels that run dm_tcount / dm_tshare / dm_tcodes / dm_tpoint / dm_tcull. Every
 // triangle a domain draw would make is generated on the GPU and checked against an independent reference, in every mode
 // (quad and triangle domains; equal, fractional_odd and fractional_even spacing; ccw and cw):
 //  A. per patch (curated and random factors, lmax 64 and 16): entry count; no folded, overlapping or non-manifold triangles;
@@ -338,11 +338,17 @@ enum { GUARD = 4096 };
 static uint32_t expand(h16 *lev, int np, int cap, int lmax, int md, int fix, id<MTLBuffer> *list, uint32_t st[64], int *guard_ok) {
     id<MTLBuffer> bl = buf(lev, np * 6 * sizeof(h16)), b = buf(NULL, (size_t)(cap + GUARD) * 4);
     uint32_t *lp = b.contents; for (int i = 0; i < cap + GUARD; i++) lp[i] = 0xDEADBEEF;
-    uint32_t ka[12] = {0, 1, 0, 7, 0, (uint32_t)cap, (uint32_t)np, (uint32_t)lmax, (uint32_t)md, (uint32_t)fix, 0};
+    uint32_t ka[12] = {0, 1, 0, 7, 0, (uint32_t)cap, (uint32_t)np, (uint32_t)lmax, (uint32_t)md, (uint32_t)fix, 0, 1}, xa[5] = {0, 1, 0, 0, 7};
+    size_t corners = (size_t)(cap + GUARD) * 6; id<MTLBuffer> bp = buf(NULL, corners * 4), bi = buf(NULL, corners * 4), bx = buf(xa, 20);
+    uint32_t *ip = bi.contents; for (size_t i = 0; i < corners; i++) ip[i] = 0xDEADBEEF;
     id<MTLBuffer> ba = buf(ka, 48), bs = buf(NULL, 256); memset(bs.contents, 0, 256);
-    run1(g_expand, @[bl, b, ba, bs], NULL, 0, NULL, 0, MTLSizeMake(np, 1, 1), MTLSizeMake(64, 1, 1), 1);
+    run1(g_expand, @[bl, b, ba, bs, bp, bi, bx], NULL, 0, NULL, 0, MTLSizeMake(np, 1, 1), MTLSizeMake(64, 1, 1), 1);
     memcpy(st, bs.contents, 256); *guard_ok = 1;
-    for (int i = cap; i < cap + GUARD; i++) if (lp[i] != 0xDEADBEEF) { *guard_ok = 0; break; }
+    for (int i = cap; i < cap + GUARD; i++) if (lp[i] != 0xDEADBEEF || ip[(size_t)i * 6] != 0xDEADBEEF) { *guard_ok = 0; break; }
+    // the draw's indices: as many as corners, each its own corner or one of the same patch listed before
+    uint32_t nv = ((uint32_t *)ba.contents)[0], far = 0; if (((uint32_t *)bx.contents)[0] != nv) fail("expand: %u indices for %u corners", ((uint32_t *)bx.contents)[0], nv);
+    for (uint32_t i = 0; i < nv; i++) if (ip[i] / 6 > i / 6 || lp[ip[i] / 6] >> 12 != lp[i / 6] >> 12) far++;
+    if (far) fail("expand: %u indices name a later corner or another patch's", far);
     memcpy(lev, bl.contents, np * 6 * sizeof(h16));   // a fixed level is written into the factors, for the domain
     *list = b; return ((uint32_t *)ba.contents)[0];
 }

@@ -13,7 +13,7 @@ post-tessellation vertex functions. Both are rewritten here, from their MSL and 
   built on its own finds them by location. Tessellation factors stay in SPIRV-Cross's MTLQuadTessellationFactorsHalf,
   for either domain.
 * domain: [[patch]] / [[stage_in]] / [[position_in_patch]] are replaced by reads of those slots, and gl_TessCoord by
-  the point the expansion kernel's list names (TESS_MSL dm_tvert: each patch subdivided by its own hull factors).
+  the point the expansion kernel names for it (TESS_MSL dm_tpoint: each patch subdivided by its own hull factors).
 
 The domain shader's control section gives its primitive mode, spacing and vertex order as OpenGL enums.
 The translator answers a fixed default (triangles, equal spacing), so the MSL's
@@ -28,7 +28,7 @@ import dmsh_ampere
 CP_SLOTS = 33       # float4 per output control point: locations 0..31, position last
 PATCH_SLOTS = 32    # float4 per patch: patch locations 0..31
 CAPTURE_WORDS = 144
-# The subdivision, shared with the host's expansion kernel (nvn_tess.inc k_tess_msl: keep the two texts identical; test_dmsh_tess.py
+# The points of the subdivision, shared with the host's expansion kernel (nvn_tess.inc k_tess_msl: keep the two texts identical; test_dmsh_tess.py
 # checks it). md, the domain's mode: bit 0 a triangle domain (else quads), bits 1-2 the spacing (0 equal, 1 fractional_odd,
 # 2 fractional_even), bit 3 clockwise. L = the hull's six factors as SPIRV-Cross writes them for either domain
 # (MTLQuadTessellationFactorsHalf): quads: edges 0 (u=0), 1 (v=0), 2 (u=1), 3 (v=1), inside 0 (u), 1 (v); triangles: edges 0 (u=0),
@@ -51,7 +51,8 @@ CAPTURE_WORDS = 144
 # A strip of a outer and b inner segments has a + b triangles in a zipper order fixed by the indices alone (step i of the outer
 # chain before step j of the inner one when (2i+1)b <= (2j+1)a). Every triangle lies between two parallel monotone chains or inside
 # the grid, so nothing folds or overlaps, and neighbours sharing an edge generate exactly the same edge vertices (no cracks). A
-# vertex two strips share is computed by one expression. Entries: two triangles each (6 vertices; a missing second triangle
+# vertex two strips share is computed by one expression. dm_tpoint, below, is that expression for a point's code; which point each corner of a triangle
+# is only the host's kernel works out (nvn_tess.inc dm_tcodes: the walk is five times the rest of a domain shader). Entries: two triangles each (6 vertices; a missing second triangle
 # collapses to a point), at most 4096 a patch (quads at level 64: 3844 cells and 252 strip entries), numbered 0 .. dm_tcount - 1:
 # quads: the inner cells, then the strips; triangles: the outer strips, the strips of rings 1 .. n/2 - 1, then the middle triangle.
 TESS_MSL = """static inline uint dm_tsp(uint md) { return (md >> 1) & 3u; }
@@ -68,40 +69,6 @@ static inline float dm_tpos(uint k, uint n, float l, uint sp) {
     return hi ? 1.0f - p : p;
 }
 static inline bool dm_ttri(uint md) { return (md & 1u) != 0u; }
-static inline bool dm_tcull(device const half* L, uint md) { return !(float(L[0]) > 0.0f && float(L[1]) > 0.0f && float(L[2]) > 0.0f && (dm_ttri(md) || float(L[3]) > 0.0f)); }
-static inline bool dm_tones(device const half* L, float lmax, uint md) {
-    uint sp = dm_tsp(md), m = dm_ttri(md) ? 0x17u : 0x3fu;
-    for (uint i = 0u; i < 6u; i++) if ((m >> i & 1u) != 0u && dm_tn(dm_tl(L[i], lmax, sp), sp) != 1u) return false;
-    return true;
-}
-static inline uint dm_tedge(device const half* L, uint s, float lmax, uint sp, thread float& le) {
-    le = dm_tl(L[s], lmax, sp); return dm_tn(le, sp);
-}
-static inline uint dm_tcount(device const half* L, float lmax, uint md) {
-    uint sp = dm_tsp(md); float le;
-    if (dm_tones(L, lmax, md)) return 1u;
-    if (dm_ttri(md)) {
-        uint n = dm_tni(dm_tl(L[4], lmax, sp), sp), c = n & 1u;
-        for (uint s = 0u; s < 3u; s++) c += (dm_tedge(L, (s + 1u) % 3u, lmax, sp, le) + n - 1u) / 2u;
-        for (uint r = 1u; 2u * r + 2u <= n; r++) c += 3u * (n - 2u * r - 1u);
-        return c;
-    }
-    uint nu = dm_tni(dm_tl(L[4], lmax, sp), sp), nv = dm_tni(dm_tl(L[5], lmax, sp), sp), c = (nu - 2u) * (nv - 2u);
-    for (uint s = 0u; s < 4u; s++) c += (dm_tedge(L, (s + 1u) & 3u, lmax, sp, le) + ((s & 1u) != 0u ? nv : nu) - 1u) / 2u;
-    return c;
-}
-static inline uint dm_tsize(device const half* L, float lmax, uint md) { uint sp = dm_tsp(md), m = 1u; for (uint i = 0u; i < 6u; i++) if (!dm_ttri(md) || (i != 3u && i != 5u)) m = max(m, dm_tn(dm_tl(L[i], lmax, sp), sp)); return m; }
-static inline uint dm_tzpos(uint i, uint a, uint b) { uint n = (2u * i + 1u) * b; return i + (n <= a ? 0u : min(b, (n + a - 1u) / (2u * a))); }
-// Corner kk of triangle t of a strip of a outer and b inner segments: out (a point of the outer chain) and its index
-static inline void dm_tzip(uint t, uint kk, uint a, uint b, thread bool& out, thread uint& idx) {
-    if (t >= a + b) { out = true; idx = 0u; return; }
-    uint lo = 0u, hi = a;
-    while (lo < hi) { uint m = (lo + hi) / 2u; if (dm_tzpos(m, a, b) < t) lo = m + 1u; else hi = m; }
-    uint i = lo, j = t - i; bool stepA = i < a && dm_tzpos(i, a, b) == t;
-    if (kk == 0u) { out = true; idx = i; }
-    else if (stepA) { out = kk == 1u; idx = kk == 1u ? i + 1u : j; }
-    else { out = false; idx = kk == 1u ? j + 1u : j; }
-}
 // A triangle domain's point on the side of corner x towards corner y (z the third) of ring r, at the inside level's point k
 // (r <= k <= n - r): weights (x, y, z) = (1 - p_k - p_r / 3, p_k - p_r / 3, 2 p_r / 3); a ring's corners by one expression
 static inline float3 dm_tring(uint x, uint r, uint k, uint n, float l, uint sp) {
@@ -113,58 +80,25 @@ static inline float3 dm_tring(uint x, uint r, uint k, uint n, float l, uint sp) 
     w[x] = 1.0f - pk - pr / 3.0f; w[(x + 1u) % 3u] = pk - pr / 3.0f; w[(x + 2u) % 3u] = q;
     return w;
 }
-static inline float3 dm_tvert(uint e, uint k, device const half* L, float lmax, uint md) {
-    uint sp = dm_tsp(md), kk = k % 3u;
-    if ((md & 8u) != 0u && kk != 0u) kk = 3u - kk;
-    if (dm_tones(L, lmax, md)) {
-        if (dm_ttri(md)) { uint c = k < 3u ? (kk + 2u) % 3u : 2u; float3 w = float3(0.0f); w[c] = 1.0f; return w; }
-        uint2 d = k < 3u ? (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 0u) : uint2(1u, 1u)) : (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 1u) : uint2(0u, 1u));
-        return float3(float2(d), 0.0f);
-    }
-    bool out; uint idx;
-    if (dm_ttri(md)) {
-        // corners in (u, v): u (1, 0), v (0, 1), w (0, 0); counter-clockwise w -> u -> v. Side s runs from corner x = (s + 2) % 3 to (s + 3) % 3:
-        // s 0: w -> u (v = 0, L[1]), 1: u -> v (w = 0, L[2]), 2: v -> w (u = 0, L[0])
-        float li = dm_tl(L[4], lmax, sp), le; uint n = dm_tni(li, sp);
-        li = dm_tli(li, sp); uint r = e, s = 0u, ring = 0u, a = 0u, b = 0u;
-        for (; s < 3u; s++) { a = dm_tedge(L, (s + 1u) % 3u, lmax, sp, le); b = n - 2u; uint c = (a + b + 1u) / 2u; if (r < c) break; r -= c; }
-        if (s == 3u) {
-            for (ring = 1u; 2u * ring + 2u <= n; ring++) { uint c = n - 2u * ring - 1u; if (r < 3u * c) { s = r / c; r -= s * c; a = n - 2u * ring; b = a - 2u; break; } r -= 3u * c; }
-            if (2u * ring + 2u > n) {   // the middle triangle (odd n): ring (n - 1) / 2's corners
-                if (k >= 3u) return dm_tring(2u, ring, ring, n, li, sp);
-                return dm_tring((kk + 2u) % 3u, ring, ring, n, li, sp);
-            }
-        }
-        uint x = (s + 2u) % 3u;
-        dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, b, out, idx);
-        if (out && ring == 0u) { float t = dm_tpos(idx, a, le, sp); float3 w = float3(0.0f); w[x] = 1.0f - t; w[(x + 1u) % 3u] = t; return w; }
-        return out ? dm_tring(x, ring, ring + idx, n, li, sp) : dm_tring(x, ring + 1u, ring + 1u + idx, n, li, sp);
-    }
-    float lu = dm_tl(L[4], lmax, sp), lv = dm_tl(L[5], lmax, sp);
-    uint nu = dm_tni(lu, sp), nv = dm_tni(lv, sp), ic = (nu - 2u) * (nv - 2u);
-    lu = dm_tli(lu, sp); lv = dm_tli(lv, sp);
-    if (e < ic) {
-        uint ci = e % (nu - 2u), cj = e / (nu - 2u);
-        uint2 d = k < 3u ? (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 0u) : uint2(1u, 1u)) : (kk == 0u ? uint2(0u, 0u) : kk == 1u ? uint2(1u, 1u) : uint2(0u, 1u));
-        return float3(dm_tpos(1u + ci + d.x, nu, lu, sp), dm_tpos(1u + cj + d.y, nv, lv, sp), 0.0f);
-    }
-    uint r = e - ic, s = 0u, a = 2u, n = 2u; float le = 2.0f;
-    for (; s < 4u; s++) {
-        a = dm_tedge(L, (s + 1u) & 3u, lmax, sp, le); n = (s & 1u) != 0u ? nv : nu;
-        uint c = (a + n - 1u) / 2u;
-        if (r < c) break;
-        r -= c;
-    }
-    s = min(s, 3u);
-    dm_tzip(2u * r + (k < 3u ? 0u : 1u), kk, a, n - 2u, out, idx);
-    if (out) {
-        float p = dm_tpos(s < 2u ? idx : a - idx, a, le, sp);
+// The point a corner's code names (dm_tcodes writes it): bits 30-31 its kind. 0: position i (bits 0-6) of the first inside level and j (bits 8-14) of the second
+// (quads); 1: point i of the edge of side s (bits 8-9); 2: point k (bits 0-6) of ring r (bits 8-14) on the side of corner x (bits 16-17) (triangles);
+// 3: a corner of a patch that is not subdivided (quads: u bit 0, v bit 1; triangles: its number). What the domain shader runs for each of its vertices
+static inline float3 dm_tpoint(uint q, device const half* L, float lmax, uint md) {
+    uint sp = dm_tsp(md), kind = q >> 30, i = q & 127u, j = q >> 8 & 127u; bool tri = dm_ttri(md);
+    if (kind == 3u) { if (!tri) return float3(float(i & 1u), float(i >> 1 & 1u), 0.0f); float3 w = float3(0.0f); w[i] = 1.0f; return w; }
+    if (kind == 1u) {
+        uint s = j & 3u; float le = dm_tl(L[tri ? (s + 1u) % 3u : (s + 1u) & 3u], lmax, sp), p = dm_tpos(i, dm_tn(le, sp), le, sp);
+        if (tri) { uint x = (s + 2u) % 3u; float3 w = float3(0.0f); w[x] = 1.0f - p; w[(x + 1u) % 3u] = p; return w; }
         return s == 0u ? float3(p, 0.0f, 0.0f) : s == 1u ? float3(1.0f, p, 0.0f) : s == 2u ? float3(p, 1.0f, 0.0f) : float3(0.0f, p, 0.0f);
     }
-    return s == 0u ? float3(dm_tpos(1u + idx, nu, lu, sp), dm_tpos(1u, nv, lv, sp), 0.0f) : s == 1u ? float3(dm_tpos(nu - 1u, nu, lu, sp), dm_tpos(1u + idx, nv, lv, sp), 0.0f)
-         : s == 2u ? float3(dm_tpos(nu - 1u - idx, nu, lu, sp), dm_tpos(nv - 1u, nv, lv, sp), 0.0f) : float3(dm_tpos(1u, nu, lu, sp), dm_tpos(nv - 1u - idx, nv, lv, sp), 0.0f);
+    float lu = dm_tl(L[4], lmax, sp); uint nu = dm_tni(lu, sp); lu = dm_tli(lu, sp);
+    if (tri) return dm_tring(q >> 16 & 3u, j, i, nu, lu, sp);
+    float lv = dm_tl(L[5], lmax, sp); uint nv = dm_tni(lv, sp); lv = dm_tli(lv, sp);
+    return float3(dm_tpos(i, nu, lu, sp), dm_tpos(j, nv, lv, sp), 0.0f);
 }
 """
+# What a domain draw binds at INFO_BUFFER (nvn_tess.inc fills it: par[4..15])
+DRAW_MSL = "struct dm_tdraw { uint4 a, b; device const uint* list; device const uint* points; };\n"
 CP_BUFFER, INFO_BUFFER = 14, 15                  # domain (vertex stage) buffer indices, beside nvn_mtl.m's 1-13 / 16-30
 INDEX_BUFFER, CAPTURE_BUFFER = 24, 25            # hull (compute) buffer indices, beside SPIRV-Cross's 26-29
 
@@ -416,7 +350,7 @@ def domain(src, spv, mode):
         if not p.startswith('constant spvDescriptorSetBuffer0& '):
             raise ValueError('tessellation: unknown domain parameter ' + p)
         keep.append(p)
-    keep += ['uint dm_vid [[vertex_id]]', f'device const float4* dm_tbuf [[buffer({CP_BUFFER})]]', f'constant uint4* dm_tinfo [[buffer({INFO_BUFFER})]]']
+    keep += ['uint dm_vid [[vertex_id]]', f'device const float4* dm_tbuf [[buffer({CP_BUFFER})]]', f'constant dm_tdraw& dm_ti [[buffer({INFO_BUFFER})]]']
     # control point inputs
     m, lines = _struct(src, 'main0_in')
     cp_loads = []
@@ -449,13 +383,24 @@ def domain(src, spv, mode):
             raise ValueError('tessellation: domain patch input ' + mem + ' is not a 4-component slot')
         patch_loads.append((mem, ty, _location(io, mem, 'in', True)))
         plain.append(f'    {ty}4 {mem};')
-    # Maxwell reads an attribute of a control point past the patch (the translator's index 0x80000000 for one) as zero
-    helper = ('template<typename T> struct dm_cps\n{\n    T e[32];\n    uint n;\n'
-              '    T operator[](uint i) const thread { return i < n && i < 32u ? e[i] : T{}; }\n'
-              '    uint size() const thread { return n; }\n};\n\n' + TESS_MSL + '\n')
+    # Maxwell reads an attribute of a control point past the patch (the translator's index 0x80000000 for one) as zero.
+    # Control points named by a number (all, in most shaders) are read one by one: an array of every control point in thread
+    # memory went to scratch memory on Adreno (Machlator, 2026-12-24). Any other use of gl_in keeps the array.
+    fixed = re.compile(r'\bpatchIn\.gl_in\[(\d+)u?\]\.(\w+)\b')
+    named = sorted({(int(i), mem) for i, mem in fixed.findall(src)})
+    known = {mem for mem, _, _ in cp_loads}
+    single = m is not None and all(mem in known for _, mem in named) and 'gl_in' not in fixed.sub('', src).replace('patch_control_point<main0_in> gl_in;', '')
+    array = '' if single else ('template<typename T> struct dm_cps\n{\n    T e[32];\n    uint n;\n'
+                               '    T operator[](uint i) const thread { return i < n && i < 32u ? e[i] : T{}; }\n'
+                               '    uint size() const thread { return n; }\n};\n\n')
+    helper = array + TESS_MSL + DRAW_MSL + '\n'
 
+    if single:
+        plain = [ln for ln in plain if 'gl_in' not in ln]
+        src = fixed.sub(lambda f: f'dm_c{f.group(1)}_{f.group(2)}', src)
+        m, _ = _struct(src, 'main0_patchIn')
     if m:
-        src = src[:m.start()] + helper + 'struct main0_patchIn\n{\n' + '\n'.join(plain) + '\n};' + src[m.end():]
+        src = src[:m.start()] + helper + ('struct main0_patchIn\n{\n' + '\n'.join(plain) + '\n};' if plain else '') + src[m.end():]
     entry = entry_pattern.search(src)
     o = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     pos = re.search(r'float4 (\w+) \[\[position(?:, invariant)?\]\];', o.group(1)) if o else None
@@ -464,25 +409,31 @@ def domain(src, spv, mode):
     if not entry:
         raise ValueError('tessellation: domain entry point not found')
     ld = lambda v, ty, at: f'as_type<{ty}4>({at})' if ty != 'float' else at
-    # dm_tinfo[0] = {0, control points, patch-output offset, 0}; dm_tinfo[1] = {factor offset, cell-list offset, md, lmax}. Vertex v is
-    # corner v % 6 of the list entry v / 6 (patch << 12 | entry, see TESS_MSL dm_tvert), written by the host's expansion kernel, which
-    # lists no entry for a culled patch. The effective mode (md) is resolved at draw time from the paired hull and domain shaders.
-    pro = ['    uint dm_e = ((device const uint*)((device const uchar*)dm_tbuf + dm_tinfo[1].y))[dm_vid / 6u];',
-           '    uint gl_PrimitiveID = dm_e >> 12, dm_k = dm_vid % 6u;',
-           '    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;',
-           '    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);']
+    # dm_ti (nvn_tess.inc): a = {0, control points, patch-output offset, 0}, b = {factor offset, 0, md, lmax}, the entry list and the points. Vertex v is
+    # corner v % 6 of the list entry v / 6 (patch << 12 | entry), at the point its code names; both are written by the host's expansion
+    # kernel, which lists no entry for a culled patch. The effective mode (md) is resolved at draw time from the paired hull and domain shaders.
+    pro = ['    uint gl_PrimitiveID = dm_ti.list[dm_vid / 6u] >> 12;',
+           '    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_ti.b.x) + ulong(gl_PrimitiveID) * 6u;',
+           '    float3 gl_TessCoord = dm_tpoint(dm_ti.points[dm_vid], dm_lev, float(dm_ti.b.w), dm_ti.b.z);']
     # SPIRV-Cross omits the stage-in struct for procedural domain shaders that read
     # tessellation coordinates or a primitive ID without consuming patch attributes.
     if m:
-        pro.insert(0, '    uint dm_ncp = dm_tinfo[0].y;')
+        pro.insert(0, '    uint dm_ncp = dm_ti.a.y;')
         pro += ['    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * ' + str(CP_SLOTS) + 'u;',
-                '    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;',
-                '    main0_patchIn patchIn;',
-                '    patchIn.gl_in.n = dm_ncp;',
-                '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
-                '    {']
-        pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
-        pro += ['    }']
+                '    device const float4* dm_pp = dm_tbuf + dm_ti.a.z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;']
+        if plain:
+            pro += ['    main0_patchIn patchIn;']
+        if single:
+            kind = {mem: (ty, slot) for mem, ty, slot in cp_loads}
+            for i, mem in named:
+                ty, slot = kind[mem]
+                pro += [f'    {ty}4 dm_c{i}_{mem} = ' + (f'{i}u < dm_ncp ? {ld(mem, ty, f"dm_cp[{i * CP_SLOTS + slot}u]")} : {ty}4(0);' if i < 32 else f'{ty}4(0);')]
+        else:
+            pro += ['    patchIn.gl_in.n = dm_ncp;',
+                    '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
+                    '    {']
+            pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
+            pro += ['    }']
         pro += [f'    patchIn.{mem} = {ld(mem, ty, f"dm_pp[{slot}u]")};' for mem, ty, slot in patch_loads]
     body_start = entry.end()
     end, depth = body_start, 1
@@ -493,7 +444,7 @@ def domain(src, spv, mode):
     if 'return out;' not in body:
         raise ValueError('tessellation: domain without return')
     head = 'vertex main0_out main0(' + ', '.join(keep) + ')\n{\n'
-    src = src[:entry.start()] + ('' if m else TESS_MSL + '\n') + head + '\n'.join(pro) + '\n' + body + src[end - 1:]
+    src = src[:entry.start()] + ('' if m else TESS_MSL + DRAW_MSL + '\n') + head + '\n'.join(pro) + '\n' + body + src[end - 1:]
     facts = {'md': md, 'md_mask': md_mask, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS}
     for k in ('mode', 'spacing', 'winding', 'point_mode'):
         if k in mode:

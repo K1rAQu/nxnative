@@ -31574,7 +31574,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (g_pvm.on) { pv_mesh_encode(en); return; }
     if (g_wl.on) { wl_encode(en); return; }   // nvn_wline.inc: 6 vertices a segment
     if (g_geo_program) {
-        if (g_tess_ind) { enc_r_draw_indirect(en, mp, g_tess_ind); return; }   // nvn_tess.inc: the expansion kernel's vertex count
+        if (g_tess_ind) { enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, g_tess_ix, g_tess_ixlen, g_tess_ind); return; }   // nvn_tess.inc: the expansion kernel's index list and count
         if (g_geo_count) enc_r_draw_indexed(en, mp, g_geo_count, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, 1, 0, (uint32_t)g_draw_binst);   // geo_lean_tri's slots
         else enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, g_geo_args);
         return;
