@@ -14,6 +14,7 @@
 #include <dlfcn.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include "nvn_live_wait.h"
 
 @interface LiveJob : NSObject { @public NSString *key; NSData *control, *code; NSMutableData *pixels; NSMutableArray<dispatch_block_t> *after; } @end   // after: run once it is translated or refused; pixels: program headers
 @implementation LiveJob @end
@@ -26,7 +27,8 @@ static NSMutableDictionary<NSString *, id> *g_live_shaders;   // key → the ans
 static NSMutableArray<LiveJob *> *g_live_queue;               // not begun yet
 static pthread_mutex_t g_live_mu = PTHREAD_MUTEX_INITIALIZER; // these two and the counts below
 static pthread_cond_t g_live_work = PTHREAD_COND_INITIALIZER, g_live_done = PTHREAD_COND_INITIALIZER;
-static unsigned g_live_threads, g_live_idle; static size_t g_live_bytes;
+static unsigned g_live_threads, g_live_idle, g_live_busy; static size_t g_live_bytes;   // busy: jobs with the translators
+static int g_live_watched; static pthread_cond_t g_live_watch = PTHREAD_COND_INITIALIZER;   // live_watch: made, and woken when there is work
 static NSString *g_live_python, *g_live_compiler, *g_live_cache;
 static int (*g_live_library)(const char *profile, const char *cache, const char *chain, const char *request, const char *key);
 
@@ -141,18 +143,43 @@ static NSDictionary *live_build(LiveJob *job) {
     return entry;
 }
 
+// The front end's screen for a game that waits for its shaders (front.h); none in the unit tests
+__attribute__((weak)) void front_shader_wait(long ready, long waiting) { (void)ready; (void)waiting; }
+uint64_t mtl_present_count(void);
+// Shows that screen while stages are being translated and the game draws nothing, with how many are ready (those of earlier runs too, as the game asks for them) and how many it has
+// handed over that are not. How many a game has in all is not known here
+static void *live_watch(__unused void *arg) {
+    pthread_setname_np("dm.nvn.live-watch");
+    pthread_mutex_lock(&g_live_mu);
+    for (;;) {
+        while (!g_live_queue.count && !g_live_busy) pthread_cond_wait(&g_live_watch, &g_live_mu);
+        live_wait w; live_wait_begin(&w, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9, mtl_present_count());
+        for (int over = 0; !over;) {
+            const unsigned long waiting = g_live_queue.count + g_live_busy, all = g_live_shaders.count;
+            pthread_mutex_unlock(&g_live_mu);
+            const double now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+            const live_wait_do what = live_wait_step(&w, now, mtl_present_count(), waiting);
+            if (what == LIVE_WAIT_SHOW) front_shader_wait(all > waiting ? (long)(all - waiting) : 0, (long)waiting);
+            else if (what == LIVE_WAIT_HIDE) front_shader_wait(0, -1);
+            if (!(over = live_wait_over(&w, now))) usleep(500000);
+            pthread_mutex_lock(&g_live_mu);
+        }
+    }
+    return NULL;
+}
+
 static void *live_worker(__unused void *arg) {
     pthread_setname_np("dm.nvn.translate");
     pthread_mutex_lock(&g_live_mu);
     for (;;) @autoreleasepool {
         while (!g_live_queue.count) { g_live_idle++; pthread_cond_wait(&g_live_work, &g_live_mu); g_live_idle--; }
         LiveJob *job = g_live_queue[0];
-        [g_live_queue removeObjectAtIndex:0];
+        [g_live_queue removeObjectAtIndex:0]; g_live_busy++;
         pthread_mutex_unlock(&g_live_mu);
         NSDictionary *entry = live_build(job);
         if (entry) MLOG("runtime shader %s (%s) ready", job->key.UTF8String, [entry[@"stage"] UTF8String]);
         pthread_mutex_lock(&g_live_mu);
-        g_live_bytes -= job->control.length + job->code.length;
+        g_live_bytes -= job->control.length + job->code.length; g_live_busy--;
         g_live_shaders[job->key] = entry ?: NSNull.null;
         pthread_cond_broadcast(&g_live_done);
         pthread_mutex_unlock(&g_live_mu);
@@ -242,7 +269,11 @@ static int live_compile(NSString *key, const NVNshaderData *sd, NSData *drawn_wi
             }
             pthread_attr_destroy(&a);
         }
-        pthread_cond_signal(&g_live_work);
+        if (!g_live_watched) {
+            pthread_t t; g_live_watched = 1;
+            if (!pthread_create(&t, NULL, live_watch, NULL)) pthread_detach(t);
+        }
+        pthread_cond_signal(&g_live_work); pthread_cond_signal(&g_live_watch);
     }
     const int pending = [saved isKindOfClass:LiveJob.class];
     if (pending) {

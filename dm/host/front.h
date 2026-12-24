@@ -51,6 +51,10 @@ void front_progress(const char *title, long done, long total);
 // front_progress call's values on the front end's main thread (title NULL when the step ends; the title is valid during the call) and the front end shows no screen of its own.
 // NULL (the default): the front end's screen above
 extern void (*front_progress_hook)(const char *title, long done, long total);
+// The game waits for shaders that are translated on this device (nvn_live.inc live_watch): ready of them are done, waiting are not. A small window of its own with these counts, updated on
+// each call; waiting < 0 takes it away. Not a view over the game's, as front_progress's is: Machlator shows a program's controls only for a window without a Metal view. It takes no
+// keyboard focus, so the game goes on, and its button hides it for this wait. Any thread; does not block. Nothing is shown without a window
+void front_shader_wait(long ready, long waiting);
 #include <stdint.h>
 #include <stddef.h>
 // Text input box (for the software keyboard swkbd): the main thread shows a native input box and the calling thread blocks until the user confirms / cancels.

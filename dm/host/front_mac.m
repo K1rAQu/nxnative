@@ -2760,6 +2760,41 @@ void front_progress(const char *title, long done, long total) {
     });
 }
 
+// The window of a game that waits for its shaders (front.h front_shader_wait)
+static NSWindow *g_wait; static NSTextField *g_wait_count; static NSProgressIndicator *g_wait_bar; static BOOL g_wait_on, g_wait_hidden;   // main thread only
+@interface DmShaderWait : NSObject @end
+@implementation DmShaderWait
+- (void)hide:(id)sender { (void)sender; g_wait_hidden = YES; g_wait_on = NO; [g_wait_bar stopAnimation:nil]; [g_wait orderOut:nil]; }
+@end
+void front_shader_wait(long ready, long waiting) {
+    if (!g_layer) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (waiting < 0) {
+            g_wait_hidden = NO;
+            if (g_wait_on) { g_wait_on = NO; [g_wait_bar stopAnimation:nil]; [g_wait orderOut:nil]; }
+            return;
+        }
+        if (g_wait_hidden) return;
+        if (!g_wait) {
+            static DmShaderWait *target; target = [DmShaderWait new];
+            g_wait = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 160) styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+            g_wait.title = @"Preparing shaders"; g_wait.releasedWhenClosed = NO;
+            NSTextField *note = prog_label(NSMakeRect(20, 118, 420, 20), 13, NSFontWeightRegular, NSColor.secondaryLabelColor);
+            note.stringValue = @"The game is not stuck. Each shader is prepared only once.";
+            g_wait_bar = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(20, 88, 420, 20)];
+            g_wait_bar.style = NSProgressIndicatorStyleBar; g_wait_bar.indeterminate = YES;
+            g_wait_count = prog_label(NSMakeRect(20, 60, 420, 20), 13, NSFontWeightRegular, NSColor.labelColor);
+            NSButton *hide = [NSButton buttonWithTitle:@"Hide" target:target action:@selector(hide:)];
+            hide.frame = NSMakeRect(180, 14, 100, 32);
+            for (NSView *v in @[note, g_wait_bar, g_wait_count, hide]) [g_wait.contentView addSubview:v];
+            [g_wait center];
+        }
+        g_wait_count.stringValue = [NSString stringWithFormat:@"Ready: %@, waiting: %@", [NSNumberFormatter localizedStringFromNumber:@(ready) numberStyle:NSNumberFormatterDecimalStyle],
+                                    [NSNumberFormatter localizedStringFromNumber:@(waiting) numberStyle:NSNumberFormatterDecimalStyle]];
+        if (!g_wait_on) { g_wait_on = YES; [g_wait_bar startAnimation:nil]; [g_wait orderFront:nil]; }
+    });
+}
+
 // Offline HTML pages (web_apple.m): the page's view covers the game view and resizes with it; it is the first responder while shown (front_web_show), and the game view again after
 void front_web_attach(NSView *box) { NSView *v = g_win.contentView; box.frame = v.bounds; [v addSubview:box]; }
 void front_web_detach(NSView *box) { if (box.window && box.window.firstResponder != box.window.contentView) [box.window makeFirstResponder:box.window.contentView]; }
