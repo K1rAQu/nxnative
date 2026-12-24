@@ -59,7 +59,10 @@ static _Atomic uint64_t g_mp_begun, g_mp_done;   // this module's protection cha
 static _Atomic uint64_t g_prot_begun, g_prot_done;   // read-only protection operations begun and finished: on_fault / prep_write rescan if one ran while they released a shared page
 static void mp(uintptr_t a, size_t len, int prot) {
     atomic_fetch_add(&g_mp_begun, 1);
-    uint64_t t = mach_absolute_time(); mprotect((void *)a, len, prot); atomic_fetch_add(&g_mp_done, 1);
+    uint64_t t = mach_absolute_time();
+    // Where the host's page is smaller than the tracker's (nvn_dirty_page) a pool may end beside a hole inside one of our pages, and the call for the whole is refused: page by page then
+    if (mprotect((void *)a, len, prot)) { size_t h = (size_t)getpagesize(); if (h < g_pg) for (size_t o = 0; o < len; o += h) mprotect((void *)(a + o), h, prot); }
+    atomic_fetch_add(&g_mp_done, 1);
     atomic_fetch_add(&g_mp_ticks, mach_absolute_time() - t); atomic_fetch_add(&g_mp_calls, 1); atomic_fetch_add(&g_mp_pages, len >> g_shift);
 }
 
@@ -375,7 +378,7 @@ static void prep_write(void *addr, size_t len) {
 // at that moment could get zero geometry or return before the hooks existed, and a host write into guest memory (hle_fs.c reading a file on a game thread) read crash.c's
 // hook table while it grew (PR #2225). With no pool registered the hooks scan an empty table, so a game that never makes one pays nothing for them
 __attribute__((constructor)) static void dirty_init(void) {
-    g_pg = (uintptr_t)getpagesize(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb);
+    g_pg = nvn_dirty_page(); g_shift = __builtin_ctzl(g_pg); mach_timebase_info(&g_tb);
     dm_fault_hook_register(on_fault); dm_guest_write_prep_register(prep_write);
 }
 

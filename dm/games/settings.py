@@ -56,6 +56,11 @@ def fixups_keys(path):   # '# KEY<TAB>value' header rows of a rewriter table, as
     return {m[1]: m[2].strip() for m in re.finditer(r'^# (\w+)\t(.*)$', path.read_text(encoding='utf-8'), re.M)}
 
 
+def ue_vars(folder):   # Unreal's quality variables found in main by name (machlator/translate/nxuecvar.py; no file: not looked for), which hle_uecvar.c can lower
+    path = Path(folder) / 'main.ue_vars.tsv'
+    return {l.split('\t')[0] for l in path.read_text(encoding='utf-8').splitlines() if l and not l.startswith('#')} if path.is_file() else set()
+
+
 UNKNOWN_LANGUAGES = 'This game\'s files do not list its languages, so some of these may not be in the game. It may then show another one.'
 
 
@@ -89,6 +94,7 @@ def build(gid, patched, control, other_programs=()):
     g = game.load(gid)
     macros = dict(re.findall(r'^#define (DM_GAME_\w+) (.*)$', game.header_one(g), re.M))   # the host's own defaults, as it is compiled for this game
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
+    unreal = ue_vars(patched)
     mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
         p for folder in (patched, *other_programs) for p in Path(folder).glob('*.bin') if not p.name.endswith('.tr.bin'))
     vi_hdr, vi_res = [], []   # read once, when a row asks: main is large
@@ -121,6 +127,7 @@ def build(gid, patched, control, other_programs=()):
             return vi_res[0]
         if cond == 'languages>1': return len(langs) > 1
         if cond.startswith('fixups:'): return cond[7:] in keys
+        if cond.startswith('ue:'): return not unreal.isdisjoint(cond[3:].split('|'))
         if cond.startswith('gfxapi:'): return os.environ.get('GFXAPI', '') == cond[7:]
         if cond.startswith('platform:'): return platform == cond[9:]
         m = re.fullmatch(r'(DM_GAME_\w+)(!=|==)(.*)', cond)

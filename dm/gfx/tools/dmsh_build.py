@@ -879,10 +879,19 @@ def _ep_drop(x, ids):   # OpEntryPoint without the given interface IDs: model, f
     y[0] = len(y) << 16 | (x[0] & 0xffff)
     return y
 
+def gs_layer_only(spv):
+    """dmsh_geometry.layer_only on a translated geometry shader → what its reflection records: gs_fold (the host draws with the vertex shader's layer entry points where that vertex shader has
+    them for the same component, and runs the compute form where not) or gs_why (what stood against it, for the log)"""
+    r = dmsh_pch.spawn_run([SPIRV_CROSS, spv, '--version', '450'], capture_output=True, text=True)
+    if r.returncode: return {'gs_why': 'no GLSL: ' + r.stderr.strip()[:120]}
+    fold, why = dmsh_geometry.layer_only(r.stdout)
+    return {'gs_fold': fold} if fold else {'gs_why': ' '.join(why.split())[:160]}
+
 def geometry_finish(key, w, j, c1):
     """Build all five input-topology variants; the draw selects one at replay.
     Resources retain logical NVN stage 2 even though Metal executes a kernel.
     """
+    fold = gs_layer_only(os.path.join(w, key + '.spv')) if not j.get('tf') else {}
     code = open(j['code'], 'rb').read()
     dmsh_geometry.output_layout(code, 0)   # validate before running the translator
     jobs = [{**j, 'key': key + '_g' + str(t), 'geometry_topology': t} for t in range(5)]
@@ -925,7 +934,7 @@ def geometry_finish(key, w, j, c1):
                 save('_bl' + str(t), lean, {**refl, 'key': key + '_bl' + str(t), 'geometry': dict(layout, stride=1, lean=True, capture_reads=reads),
                                             'drv_reads': dmsh_reflect.drv_reads(lean), 'bindings': dmsh_reflect.reflect(key, 'gs', lean, res)})
         if t == 0:
-            base = {**refl, 'key': key + '_b'}
+            base = {**refl, 'key': key + '_b', **fold}
             save('_b', src, base)
             spv = os.path.join(w, k + '.reader.spv'); dmsh_geometry.flatten_sets(spv)
             r = dmsh_pch.spawn_run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)

@@ -7,6 +7,7 @@ The app has the same places as pack_app.py's, so NxNative's window and the engin
 """
 import os, plistlib, re, shutil, sys
 from pathlib import Path
+import nxuecvar
 
 ROOT = Path(os.environ.get('NX_SOURCES') or Path(__file__).resolve().parents[2])
 MARKER = 'nxnative-game.txt'   # the unpacking library's (machlator/unpack/Unpack.cs)
@@ -85,6 +86,7 @@ def pack(build, info, code, mods, profile, launcher, want):
     for p in dm.iterdir():
         if p.is_file(): p.unlink()
     for p in Path(code).iterdir(): shutil.copyfile(p, dm / p.name)
+    nxuecvar.ensure(dm)
     (dm / 'modules.txt').write_text(''.join(m + '\n' for m in mods))
     (dm / 'shader_map.tsv').write_text(MAP)
     control = extract / 'control.nacp'; lang = language(control, want)

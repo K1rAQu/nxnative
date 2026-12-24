@@ -41,6 +41,12 @@ Offered with **30 fps**, for games drawn with NVN. The game draws 30 frames a se
 
 Off, the default, keeps the 3D picture at full size. On lets the game lower its resolution when frames run heavy and raise it again when they fit, as on the Switch: steadier frame rate, at times a softer picture. Only games whose resolution control the app can hold offer it (NieR:Automata, Ocarina of Time).
 
+### Unreal picture quality
+
+An Unreal game made on the device (Machlator) has up to seven settings under **Performance**: **3D picture size**, **Shadows**, **Volumetric fog**, **Light in smoke and glass**, **Ambient occlusion**, **Screen space reflections** and **Lens effects**. All start at **As in the game**, which changes nothing; each of the others makes the game draw less, for a cooler device and a plainer picture.
+
+The app looks for Unreal's console variables in the game by the names Unreal registers them under, and shows a setting only when it found at least one of its variables. Found means that the game has the variable, not that this game draws the effect: a game that sizes its picture itself, for example, may not follow **3D picture size**. The log says at the start which variables are held and, whenever one is lowered, from what to what.
+
 ### Render scale
 
 The size of the 3D picture, from 50 to 100 %. Below 100 % the size is fixed there and the game's own dynamic resolution is off; 100 % keeps the game's own. Lower can be lighter on the GPU but is blurrier; the HUD and text keep their sharpness. Only games the app can scale offer it.
@@ -364,6 +370,10 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 |---|---|---|
 | Frame rate | `DM_FPS_TARGET` | `30`, `40` (Ocarina of Time, a 120 Hz screen), `60`, `120` (games with `fps_max 120`) |
 | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
+| 3D picture size (Unreal) | `DM_UE_RESOLUTION` | `game`, or a per cent from `25` to `99` |
+| Shadows (Unreal) | `DM_UE_SHADOWS` | `game`, `low`, `off` |
+| Light in smoke and glass (Unreal) | `DM_UE_TRANSLUCENCY` | `game`, `low`, `off` |
+| Volumetric fog, Ambient occlusion, Screen space reflections, Lens effects (Unreal) | `DM_UE_FOG`, `DM_UE_AO`, `DM_UE_REFLECTIONS`, `DM_UE_EFFECTS` | `game`, `off` |
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
 | Game language | `DM_LANG` | a language code, such as `ja` |

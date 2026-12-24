@@ -6191,7 +6191,7 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 static void pkg_hash_take(NvPkg *pk, const tex_t *t) {
     if (!dirtycheck() || pk->sparse) return;
     pk->hash = full_hash(t->mem, t->L.size);
-    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)t->mem, e = a + t->L.size, p0 = a & ~(pg - 1);
+    uintptr_t pg = nvn_dirty_page(), a = (uintptr_t)t->mem, e = a + t->L.size, p0 = a & ~(pg - 1);
     uint32_t n = (uint32_t)((e - p0 + pg - 1) / pg);
     if (n != pk->nph) { free(pk->ph); pk->ph = malloc(n * sizeof *pk->ph); pk->nph = pk->ph ? n : 0; }
     for (uint32_t i = 0; i < pk->nph; i++) { uintptr_t lo = MAX(a, p0 + i * pg), hi = MIN(e, p0 + (i + 1) * pg); pk->ph[i] = full_hash((const uint8_t *)lo, hi - lo); }
@@ -6203,7 +6203,7 @@ static int g_pkg_miss_reports;
 static void pkg_miss_report(NvPkg *pk, const tex_t *t, uint64_t now) {
     if (pk->missed || g_pkg_miss_reports >= 16) return;
     pk->missed = 1; g_pkg_miss_reports++;
-    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)t->mem, e = a + t->L.size, p0 = a & ~(pg - 1);
+    uintptr_t pg = nvn_dirty_page(), a = (uintptr_t)t->mem, e = a + t->L.size, p0 = a & ~(pg - 1);
     uint32_t changed = 0, first = UINT32_MAX, last = 0;
     for (uint32_t i = 0; i < pk->nph; i++) { uintptr_t lo = MAX(a, p0 + i * pg), hi = MIN(e, p0 + (i + 1) * pg);
         if (full_hash((const uint8_t *)lo, hi - lo) != pk->ph[i]) { changed++; if (first == UINT32_MAX) first = i; last = i; } }
@@ -6231,7 +6231,7 @@ static void pkg_miss_report(NvPkg *pk, const tex_t *t, uint64_t now) {
 // are kept at the upload (pkg_edges_take), and a texture whose only written pages are its edges, with those bytes unchanged, is protected again instead of re-uploaded (pkg_edges_clean).
 // The edges are the whole storage when it lies within two pages (no page wholly inside)
 static void pkg_edge_ranges(const tex_t *t, uintptr_t r[2][2], uintptr_t *ia, uintptr_t *ie) {
-    uintptr_t pg = (uintptr_t)getpagesize(), a = (uintptr_t)t->mem, e = a + t->L.size;
+    uintptr_t pg = nvn_dirty_page(), a = (uintptr_t)t->mem, e = a + t->L.size;
     *ia = (a + pg - 1) & ~(pg - 1); *ie = e & ~(pg - 1);
     if (*ie <= *ia) { r[0][0] = a; r[0][1] = e; r[1][0] = r[1][1] = 0; *ia = *ie = 0; return; }
     r[0][0] = a; r[0][1] = *ia; r[1][0] = *ie; r[1][1] = e;
@@ -8344,7 +8344,7 @@ typedef struct { uintptr_t lo, hi; uint64_t stamp, seen; const void *rg; int tak
 static gws_span *g_gws; static size_t g_ngws, g_cgws; static pthread_mutex_t g_gws_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int g_gws_new;   // the GPU wrote storage anew, or wrote storage a texture was taken from, since cpu_unc_drop last looked
 static void whole_pages(uintptr_t lo, uintptr_t hi, uintptr_t *a, uintptr_t *e) {
-    uintptr_t pg = (uintptr_t)getpagesize();
+    uintptr_t pg = nvn_dirty_page();
     *a = (lo + pg - 1) & ~(pg - 1);
     *e = hi & ~(pg - 1);
 }
@@ -9751,7 +9751,7 @@ static void reup_note(const NvPkg *pk, const tex_t *t, unsigned taken, uint64_t 
     static int on = -1, nl; if (on < 0) on = getenv("DM_NVN_REUPLOADS") != NULL;
     if (!on || nl >= 400) return;
     nl++;
-    uintptr_t first = 0; size_t pg = (size_t)getpagesize(), n = pk->sparse ? 0 : nvn_dirty_since_except(pk->span, t->mem, t->L.size, pk->stamp, NULL, 0, &first);
+    uintptr_t first = 0; size_t pg = (size_t)nvn_dirty_page(), n = pk->sparse ? 0 : nvn_dirty_since_except(pk->span, t->mem, t->L.size, pk->stamp, NULL, 0, &first);
     unsigned layer = 0, lv = 0;
     if (n && n != SIZE_MAX && t->L.layer_size) { uint64_t o = first - (uintptr_t)t->mem; layer = (unsigned)(o / t->L.layer_size); o %= t->L.layer_size;
         while (lv + 1 < t->d.levels && nvn_tex_level_offset(&t->d, lv + 1) <= o) lv++; }
@@ -12326,6 +12326,7 @@ static void shmap_read(void) {
     NSMutableDictionary *geo_mesh;   // a vertex shader's mesh entries by lean kernel key (geo_mesh_fn; NSNull: none)
     uint8_t up_mfx;   // a compute shader that is the game's own upscaler (DM_GAME_UPSCALER_KEYS, from the shader map): 0 not decided, 1 drawn by MetalFX when DM_UPSCALER=metalfx, 2 not one or one its colour keeps (up_mfx_wanted)
     uint8_t up_color;   // such a shader's colour, from its code at load with DM_UPSCALER=metalfx (up_mfx_color; UP_COLOR_UNREAD otherwise)
+    uint8_t gs_fold;   // a geometry shader with a compute form that only gives the layer (gs_loc.gs_comp too): 1 = drawn with the vertex shader's layer entry points where those fit (prog_fold_gs)
     int gs_loc, lay_loc; char gs_comp, lay_comp;   // a slice-writing geometry shader (no function: the layer comes from input gs_loc.gs_comp) / a vertex shader with layer entry points writing output lay_loc.lay_comp (dmsh_build.py gs_slice, vs_layer_entry); -1 = none
     uint8_t buf_n, buf_idx[NVN_REFL_MAXB], has_unk_buf;   // and those that read a buffer or a handle out of one (sh_buf_list), made with tex_idx; has_unk_buf: 1 if SBUFU, SBUFQ, or GMEM is present
     uint8_t tex_n, tex_idx[NVN_REFL_MAXB]; int lists_nb;   // rf.b's bindings that name a texture or an image, in order (sh_tex_list; lists_nb: the rf.nb it was made for + 1, 0 = not made)
@@ -13099,6 +13100,11 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
         if (stage == 4) { o->tess_ok = [ts[@"md"] isKindOfClass:NSNumber.class] && [ts[@"md_mask"] isKindOfClass:NSNumber.class]; o->tess_md = tmd; o->tess_mask = tmask;
             if (zero && j[@"entry_z"]) entry = j[@"entry_z"]; }
     }
+    if (stage == 2 && [j[@"gs_fold"] isKindOfClass:[NSDictionary class]]) {   // dmsh_geometry.py layer_only; DM_GS_FOLD=0 keeps the compute form
+        static int off = -1; if (off < 0) { const char *v = getenv("DM_GS_FOLD"); off = v && !strcmp(v, "0"); }
+        if (!off) { o->gs_fold = 1; o->gs_loc = [j[@"gs_fold"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_fold"][@"comp"] description] UTF8String][0]; }
+    }
+    if (stage == 2 && j[@"gs_why"]) { static int n; if (n++ < 16) MLOG("geometry shader %s runs as compute: %s", pc.UTF8String, [[j[@"gs_why"] description] UTF8String]); }
     NSDictionary *geo = j[@"geometry"];
     if (j[@"geometry_reader"]) o->geo_output = [j[@"geometry_output"] unsignedIntValue];
     if (geo) { o->geo_vertices = [geo[@"vertices"] unsignedIntValue]; o->geo_invocations = [geo[@"invocations"] unsignedIntValue];
@@ -13233,11 +13239,14 @@ static NvShader *shader_get_layer(NvShader *vs) {
 // stage is rebound: a stub that does not fit its vertex shader stays in the program, and only a draw with it gets a red line (draw_gs_check)
 static void prog_fold_gs(NvProg *o) {
     NvShader *g = o->sh[2];
-    if (!g || g->fn || !o->sh[0]) return;
+    if (!g || (g->fn && !g->gs_fold) || !o->sh[0]) return;
     NvShader *v = o->sh[0], *l = v->lay_loc == g->gs_loc && v->lay_comp == g->gs_comp ? shader_get_layer(v) : nil;
-    if (!l) return;
+    if (!l) {
+        static int n; if (g->fn && n++ < 8) MLOG("geometry shader %s only picks the layer from input %d.%c, but vertex shader %s has no layer entry points for it: it runs as compute", g->key, g->gs_loc, g->gs_comp, v->key);
+        return;
+    }
     o->sh[0] = l; o->sh[2] = nil;
-    static int once; if (!once++) MLOG("geometry shader %s writes only the layer: vertex shader %s draws with its layer entry points instead (layered pass)", g->key, v->key);
+    static int once; if (once++ < 8) MLOG("geometry shader %s writes only the layer: vertex shader %s draws with its layer entry points instead (layered pass)", g->key, v->key);
 }
 // A draw whose geometry stage has no function (a slice writer that does not fit the vertex shader, prog_fold_gs) runs without it, reaching only the first layer, as before
 static uint64_t g_gs_miss_draws;
@@ -13583,7 +13592,7 @@ static void treg_sampled_pkg_notes(int force_full) {
             if (npg > 1) qsort(pgs, (size_t)npg, sizeof pgs[0], spkg_pg_cmp);
             int u = 0;
             for (int k = 0; k < npg; k++) if (!u || pgs[k] != pgs[u - 1]) pgs[u++] = pgs[k];
-            uintptr_t host_pg = (uintptr_t)getpagesize();
+            uintptr_t host_pg = nvn_dirty_page();
             for (size_t i = 0; i < g_sampled_pkg_large_n; ) {
                 int tid = g_sampled_pkg_large[i];
                 treg_t *r = &g_treg[tid];
@@ -21494,21 +21503,23 @@ static void warm_load_begin(void) {
 }
 // A prewarm list may name shaders of another version of the game: the bundled list of the version the profile was brought up on, packed with another version (the NSP script's
 // derived profile: Hollow Knight: Silksong's 1.0.30000 list named 16 shaders its base game 1.0.27776 does not have), or a device's pso_user.tsv kept across a game update.
-// A line with a key the shader map does not have is dropped quietly (the keys are counted in the "prewarm done" line); the game never draws with it
+// A line with a key the shader map does not have is dropped quietly (the keys are counted in the "prewarm done" line); the game never draws with it.
+// A game made on the device has an empty shader map: its shaders are those translated in earlier runs (live_ready), and pso_user.tsv names them
 static NSString *warm_map_stage(NSString *key) {
     NSString *mk = [key hasSuffix:@"_b"] ? [key substringToIndex:key.length - 2] : key;   // library names are <map key>_b
-    return g_shmap[mk];
+    return g_shmap[mk] ?: live_ready(mk)[@"stage"];
 }
 static int warm_stale(NSString *key, NSMutableSet<NSString *> *stale) {
+    if ([stale containsObject:key]) return 1;
     if (warm_map_stage(key)) return 0;
-    if (![stale containsObject:key]) { [stale addObject:key]; g_warm_skip_stale++; }
+    [stale addObject:key]; g_warm_skip_stale++;
     return 1;
 }
 static int warm_stale_vs(NSString *key, uint8_t stage, NSMutableSet<NSString *> *stale) {
     // Compute-path geometry readers (<map key>_bgv) run in the vertex slot (stage 0) of an R row.
     if (key.length > 4 && [key hasSuffix:@"_bgv"]) {
         if (stage != 0) return 1;
-        NSString *st = g_shmap[[key substringToIndex:key.length - 4]];
+        NSString *st = warm_map_stage([key substringToIndex:key.length - 4]);
         if ([st isEqualToString:@"geometry"]) return 0;
         if (!st && ![stale containsObject:key]) { [stale addObject:key]; g_warm_skip_stale++; }
         return 1;
@@ -26929,7 +26940,7 @@ static void shader_prefetch_rest(void) {
         for (unsigned i = 0; i < pg->nstage; i++) {
             uint8_t md[8]; if (!prog_key(pg, i, md)) MDIE("program stage %u has no shader key", i);
             NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
-            NSString *stage = g_shmap[k]; int st = stage ? stage_of(stage) : -1;
+            NSString *stage = g_shmap[k] ?: live_ready(k)[@"stage"]; int st = stage ? stage_of(stage) : -1;   // one still being translated is left to its draw
             if (st < 0) continue;
             NSString *lk = [k stringByAppendingString:@"_b"], *ck = shcache_key(lk, st, zero);
             if (g_shcache[ck] || [seen containsObject:ck]) continue;

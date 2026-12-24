@@ -9,6 +9,7 @@ What rows() gives, a line per setting, its fields separated by tabs:
 """
 import json, os, sys
 from pathlib import Path
+import nxuecvar
 
 ROOT = Path(os.environ.get('NX_SOURCES') or Path(__file__).resolve().parents[2])
 BEGIN, END = '# NxNative settings', '# NxNative settings end'   # the window's own lines in env.txt (main.m write_env)
@@ -18,7 +19,7 @@ HIDDEN = {
     'DM_HDR': 'a grey picture on some phones',
     'DM_FULLSCREEN': 'a Mac window', 'DM_PAUSE_ON_FOCUS_LOSS': 'a Mac window', 'DM_WINDOW_TOP': 'a Mac window', 'DM_KBD_PLAYER': 'Mac keyboards', 'DM_PAD_BACKGROUND': 'a Mac window',
     'DM_SW2': 'no Bluetooth of its own', 'DM_MIC': 'no microphone', 'DM_MIC_GAIN': 'no microphone', 'DM_NETWORK': 'not tried', 'DM_METAL_HUD': 'Machlator has its own',
-    'DM_PSO_MTL4': 'the pipelines are kept by Machlator', 'DM_PSO_PREBUILD': 'the same', 'DM_PSO_WARM_MAX': 'the same: its list finds nothing in an app whose shaders are translated as they are asked for',
+    'DM_PSO_MTL4': 'the pipelines are kept by Machlator', 'DM_PSO_PREBUILD': 'the same', 'DM_PSO_WARM_MAX': 'the same; the preparing before the first frame stops by itself when memory runs short',
 }
 NOTES = {'DM_NVN_ANISO': 'Sharper ground and walls seen at an angle.', 'DM_PRESENT_UPSCALE': 'Sharper where the game draws fewer pixels than the screen has. More work for the graphics chip. Needs Machlator 0.5.84.',
          'DM_UPSCALER': 'MetalFX in place of the enlarging the game does itself. Needs Machlator 0.5.84.'}   # in place of a note about Macs
@@ -42,6 +43,13 @@ RUSSIAN = {
     'DM_PAD_LETTERS': ('Кнопки по буквам, а не по местам', 'A, B, X и Y игры там, где эти буквы на вашем геймпаде.', {}),
     'DM_STICK_DEADZONE_L': ('Мёртвая зона левого стика', '', {'default': 'Как в игре', '0': 'Нет'}),
     'DM_STICK_DEADZONE_R': ('Мёртвая зона правого стика', '', {'default': 'Как в игре', '0': 'Нет'}),
+    'DM_UE_RESOLUTION': ('Размер 3D-картинки', 'Меньше точек в 3D, меню остаются чёткими: видеочипу меньше работы и нагрева, картинка мягче.', {'game': 'Как в игре'}),
+    'DM_UE_SHADOWS': ('Тени', 'Низкие: тени видны ближе, мелкие предметы их не отбрасывают.', {'game': 'Как в игре', 'low': 'Низкие', 'off': 'Выключены'}),
+    'DM_UE_FOG': ('Объёмный туман', 'Выключен: без лучей света в тумане, обычный туман остаётся.', {'game': 'Как в игре', 'off': 'Выключен'}),
+    'DM_UE_TRANSLUCENCY': ('Свет в дыму и стекле', 'Низкий: свет без сглаживания. Выключен: лампы не освещают дым и прозрачные предметы, они могут стать темнее.', {'game': 'Как в игре', 'low': 'Низкий', 'off': 'Выключен'}),
+    'DM_UE_AO': ('Затенение в углах', 'Выключено: углы и щели без мягкой тени.', {'game': 'Как в игре', 'off': 'Выключено'}),
+    'DM_UE_REFLECTIONS': ('Отражения', 'Выключены: вода и полы отражают меньше.', {'game': 'Как в игре', 'off': 'Выключены'}),
+    'DM_UE_EFFECTS': ('Эффекты объектива', 'Выключены: без размытия движения, глубины резкости, бликов, цветной каймы и лучей света, если они есть в игре.', {'game': 'Как в игре', 'off': 'Выключены'}),
     'DM_PRESENT_SNAP': ('Запас кадров', 'Ровнее, но картинка запаздывает до одного кадра.', {}),
     'DM_NVN_ENC_THREAD': ('Отдельный поток для графики', 'Выключать только для проверки: без него обычно медленнее.', {}),
     'DM_FPS_HOLD': ('Держать ровный шаг, когда кадры опаздывают', '', {}),
@@ -78,6 +86,7 @@ def listed(app):
     if (dm / 'launcher.json').is_file(): return json.loads((dm / 'launcher.json').read_text(encoding='utf-8'))['settings']
     title = first_line(dm / 'title.txt')
     if not title: raise ValueError('the game brings no list of settings')
+    nxuecvar.ensure(dm)   # a game prepared before there was such a file
     sys.path[:0] = [p for p in (str(ROOT / 'dm/games'), str(ROOT / 'dm/tools')) if p not in sys.path]
     import settings
     want = {'SETTINGS_PLATFORM': 'mac', 'GFXAPI': 'nvn', 'DM_LANG': first_line(dm / 'language.txt') or 'en-US'}

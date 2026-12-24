@@ -17,6 +17,8 @@ It has no SwiftUI and starts no other programs beside itself, because Machlator 
     (the profile keys `programs` and `program_of`). `test_nup.py` checks it with made-up files against what `scripts/pack_nup.py` makes of them.
   - `nxt_settings` (the window's Settings): the rows of `dm/games/settings.tsv` a game has (`nxsettings.py`), from its `dm/launcher.json` or, for a game made on the device, from its own modules. Rows that do nothing under
     Machlator are left out, each with its reason (`HIDDEN`). `test_settings.py` checks the list of every profile.
+     An Unreal game also gets settings for its picture quality: `nxuecvar.py` looks for the console variables by name in `main` and writes those it finds to `dm/main.ue_vars.tsv`, when the game is
+     prepared or its settings are first opened; `dm/host/hle_uecvar.c` lowers them. What is not found has no row (`test_uecvar.py`).
   - `nx_live_translate` (the engine, `DM_NVN_RUNTIME_LIBRARY`, `dm/gfx/nvn/nvn_live.inc`): one shader when the game first asks for it (`nxshaders.py`), kept in the game's temp folder for later starts. NVN2 (Switch 2) shaders of every stage, task and mesh included, go the same way.
     A vertex or mesh shader gets the outputs its pixel shaders read and it does not write only from the pixel shaders the engine has met by then. `test_nvn2.py` translates made-up shaders of every stage and compares them with the packer's build.
   - `launcher.c`: such a game's program. It sets what the engine wants to know and becomes the engine. NxNative puts its own engine into the game at every start.

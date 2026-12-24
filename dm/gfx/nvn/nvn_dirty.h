@@ -1,5 +1,6 @@
 // Write-protect dirty-page tracking for guest memory (nvn_dirty.c)
 #pragma once
+#include <unistd.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -17,6 +18,11 @@ void nvn_dirty_note_sparse_write(void);                            // Record a w
 void nvn_dirty_protect_shadow(const void *addr, size_t len);       // The same, for physical pages behind a misaligned sparse shadow copy: a later write moves nvn_dirty_shadow_writes
 uint64_t nvn_dirty_shadow_writes(void);                            // Writes so far to pages protected for shadow copies
 uint64_t nvn_dirty_log_now(void);                                  // Current sequence number of the dirty-page ring
+// The tracker's page: the host's, and at least the 16 KB of the Macs it was written for. Linux (Machlator) has pages of 4 KB and a limit of 65,530 mappings for a process, and a change of
+// protection in the middle of a mapping cuts it in three: Hogwarts Legacy on a phone reached 27,000 pieces of pool memory in half an hour, 63,093 mappings in all, and then the next
+// allocation failed ("Unreal heap: out of memory"). A larger unit also takes fewer faults for the same writes. Whoever compares addresses with nvn_dirty_log_take's pages, or asks which of
+// a texture's pages are wholly its own, goes by this and not by getpagesize()
+static inline uintptr_t nvn_dirty_page(void) { uintptr_t pg = (uintptr_t)getpagesize(); return pg < 0x4000 ? 0x4000 : pg; }
 int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages);   // Host-page-aligned addresses stamped since *cursor; 0 = none, >0 = count, -1 = overflow/in-flight (caller falls back to full scan)
 uint64_t nvn_dirty_adds(void);                                     // Total tracked-range registrations so far (detects new pools / range reuse)
 int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_ranges);   // Newly registered [base, end) ranges since *cursor; 0 = none, >0 = count, -1 = overflow (caller falls back to full scan)

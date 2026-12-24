@@ -158,7 +158,7 @@ dm/gfx/tools/vbf.py	shader:stage:*	Virtuos archive input to shader scanning
 dm/gfx/tools/kit.py	shader:stage:*	KIT archive input to shader scanning
 dm/gfx/tools/dmsh_mesh.py	shader:stage:gs	passthrough geometry composed into a mesh shader
 dm/host/hle_fpslock.c	present:*	build-gated engine frame limits and dynamic resolution
-dm/host/hle_uecvar.c	present:*	Unreal console variables found by name; the texture pool (profile ue_texture_pool)
+dm/host/hle_uecvar.c	present:*	Unreal console variables found by name; the texture pool (profile ue_texture_pool); the player's quality settings (DM_UE_*)
 dm/tools/ue_cvar.py	present:*	Unreal console-variable fixups for frame limits, present intervals and texture pools
 dm/tools/ue_fixed_rate.py	present:*	Unreal fixed-frame-rate fixups (GEngine->FixedFrameRate) for fps_target
 dm/gfx/tools/mvgl.py	api:gl	MVGL archive input to OpenGL shader scanning

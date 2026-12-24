@@ -312,3 +312,128 @@ def lean(src, out_stride):
     for b in bases:
         j, _ = defs[b]; lines[j] = re.sub(r'\* 144;$', f'* {max(len(reads), 1)};', lines[j])
     return '\n'.join(l for l in lines if l != '' or True), reads
+
+
+_TOK = re.compile(r'\s*(?:(\d+\.\d*(?:e[+-]?\d+)?|\.\d+)|(0x[0-9a-fA-F]+|\d+)u?|([A-Za-z_]\w*)|(<<|>>|.))')
+
+
+class _Refused(ValueError):
+    pass
+
+
+def _value(text, var, ins):
+    """One expression of a geometry stage's GLSL as a value: ('in', location, component, vertex, 'f' | 'i'), ('pos', component, vertex, 'f' | 'i'), ('k', integer), ('all', ...) for a whole
+    vector, or ('?', text) for anything else. The last entry of the first two: the bits as a float or as an integer."""
+    toks, at = [], 0
+    text = text.strip()
+    while at < len(text):
+        m = _TOK.match(text, at)
+        if not m: return ('?', text)
+        toks.append((m.lastindex, m[m.lastindex])); at = m.end()
+    pos = 0
+    def peek(): return toks[pos][1] if pos < len(toks) else ''
+    def take(want=None):
+        nonlocal pos
+        if pos >= len(toks) or (want and toks[pos][1] != want): raise _Refused(text)
+        pos += 1; return toks[pos - 1]
+    def swizzle(v):
+        while peek() == '.':
+            take(); c = take()[1]
+            if v[0] != 'all' or c not in tuple('xyzw'): raise _Refused(text)
+            v = (*v[1:-1], c, v[-1], 'f') if v[1] == 'in' else ('pos', c, v[-1], 'f')
+        return v
+    def atom():
+        kind, s = take()
+        if s == '(':
+            v = expr(); take(')'); return v
+        if s == '-':
+            v = atom(); return ('k', -v[1]) if v[0] == 'k' else ('?', text)
+        if kind == 2: return ('k', int(s, 0))
+        if kind == 1: return ('?', s)
+        if kind != 3: raise _Refused(text)
+        if peek() == '(':
+            take(); v = expr(); take(')')
+            if s in ('floatBitsToInt', 'floatBitsToUint') and v[0] in ('in', 'pos') and v[-1] == 'f': return (*v[:-1], 'i')
+            if s in ('intBitsToFloat', 'uintBitsToFloat') and v[0] in ('in', 'pos') and v[-1] == 'i': return (*v[:-1], 'f')
+            if s in ('int', 'uint') and (v[0] == 'k' or v[0] in ('in', 'pos') and v[-1] == 'i'): return v
+            return ('?', text)
+        if s == 'gl_in' or s in ins:
+            take('['); i = expr(); take(']')
+            if i[0] != 'k': return ('?', text) if s != 'gl_in' else _skip()
+            if s == 'gl_in':
+                take('.')
+                if take()[1] != 'gl_Position': raise _Refused(text)
+                return swizzle(('all', 'pos', i[1]))
+            return swizzle(('all', 'in', ins[s], i[1]))
+        return swizzle(var[s]) if s in var else ('?', text)
+    def _skip(): raise _Refused(text)
+    def expr():
+        v = atom()
+        while peek() in ('+', '-', '*', '&', '<<', '>>'):
+            o = take()[1]; b = atom()
+            # Left to right without precedence: right for one operator alone, and more than one is not taken
+            if v[0] != 'k' or b[0] != 'k' or peek() in ('+', '-', '*', '&', '<<', '>>'): raise _Refused(text)
+            v = ('k', {'+': v[1] + b[1], '-': v[1] - b[1], '*': v[1] * b[1], '&': v[1] & b[1], '<<': v[1] << (b[1] & 31), '>>': v[1] >> (b[1] & 31)}[o])
+        return v
+    try:
+        v = expr()
+        return v if pos == len(toks) else ('?', text)
+    except _Refused:
+        return ('?', text)
+
+
+def layer_only(glsl):
+    """Whether a geometry shader (its GLSL from SPIRV-Cross) only gives a triangle its layer: each of its three output vertices is the input vertex of the same number, position and varyings
+    unchanged, and gl_Layer holds the bits of one input component. The statements are followed as values, through any locals, so it takes more forms than dmsh_build.gs_slice, which knows
+    those of one compiler. → ({'loc': input location, 'comp': component}, '') or (None, what stands against it). Without a proof the shader runs as compute, as before."""
+    m = re.search(r'layout\(([^)]*)\) in;', glsl)
+    if not m or m[1].replace(' ', '') not in ('triangles', 'invocations=1,triangles'): return None, 'input ' + (m[1] if m else 'unknown')
+    m = re.search(r'layout\(max_vertices = (\d+), triangle_strip\) out;', glsl)
+    if not m: return None, 'output is not a triangle strip'
+    n = glsl.count('EmitVertex();')
+    if n != 3: return None, f'{n} vertices written, {m[1]} declared'
+    ins = {m[2]: int(m[1]) for m in re.finditer(r'layout\(location = (\d+)\) (?:flat )?in vec4 (\w+)\[3\];', glsl)}
+    outs = {m[2]: int(m[1]) for m in re.finditer(r'layout\(location = (\d+)\) (?:flat )?out vec4 (\w+);', glsl)}
+    at = glsl.find('void main()')
+    if at < 0 or re.search(r'^\w+ \w+\([^;]*\)\s*\{', glsl[:at], re.M): return None, 'functions of its own'
+    body = glsl[glsl.find('{', at) + 1:glsl.rstrip().rfind('}')]
+    # A block under if (false) never runs
+    while m := re.search(r'\bif \(false\)\s*\{', body):
+        end, depth = m.end(), 1
+        while depth and end < len(body): depth += (body[end] == '{') - (body[end] == '}'); end += 1
+        body = body[:m.start()] + body[end:]
+    var, position, varying, layer, emitted, ended = {}, {}, {}, None, [], False
+    for st in (s.strip() for s in re.split(r'[;{}]', body)):
+        if not st or st == 'return': continue
+        if st == 'EndPrimitive()':
+            if len(emitted) != 3: return None, 'a strip ends early'
+            ended = True; continue
+        if st == 'EmitVertex()':
+            if ended: return None, 'a second strip'
+            emitted.append((dict(position), dict(varying), layer)); continue
+        if re.fullmatch(r'(?:precise )?(?:float|int|uint|bool|vec4|ivec4|uvec4) \w+', st): continue
+        m = re.fullmatch(r'(?:precise )?(?:(?:float|int|uint|bool|vec4) )?(\w+)(?:\.([xyzw]))? = ([^=].*)', st, re.S)
+        if not m: return None, st
+        name, comp, v = m[1], m[2], _value(m[3], var, ins)
+        def parts():   # a component, or the four of a whole vector
+            if comp: return {comp: v}
+            if v[0] != 'all': return {c: ('?', st) for c in 'xyzw'}
+            return {c: (('in', v[2], c, v[3], 'f') if v[1] == 'in' else ('pos', c, v[2], 'f')) for c in 'xyzw'}
+        if name == 'gl_Position': position.update(parts())
+        elif name in outs: varying.update({(outs[name], c): x for c, x in parts().items()})
+        elif name == 'gl_Layer': layer = v
+        elif name == 'gl_PointSize': continue   # no meaning for a triangle
+        elif name.startswith('gl_'): return None, st
+        elif comp: return None, st   # a local vector written by parts
+        else: var[name] = v
+    source = set()
+    for i, (p, o, l) in enumerate(emitted):
+        for c in 'xyzw':
+            if p.get(c) != ('pos', c, i, 'f'): return None, f'vertex {i}: position.{c} = {p.get(c, ("?", "nothing"))[1:]}'
+        for (loc, c), v in sorted(o.items()):
+            if v != ('in', loc, c, i, 'f'): return None, f'vertex {i}: output {loc}.{c} = {v[1:]}'
+        if not l or l[0] != 'in' or l[-1] != 'i': return None, f'vertex {i}: layer = {l[1:] if l else "nothing"}'
+        source.add(l[1:3])
+    if len(source) != 1: return None, f'the layer comes from {sorted(source)}'
+    (loc, comp), = source
+    return {'loc': loc, 'comp': comp}, ''

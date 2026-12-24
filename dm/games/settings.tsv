@@ -11,6 +11,7 @@
 #             mac-mic: a Mac app whose modules import a supported audio input open (polling or event-based InputStream, or legacy AudioIn);
 #             vi-hdr: main or an NRO imports nn::vi::QueryDisplayHdrStatus, as loader.c dm_game_imports reads them (the game can render HDR itself; HDR's Game's HDR is listed only with it);
 #             vi-res: main or an NRO imports nn::vi::QueryDisplayBufferMaxResolution, or nn::vi::ListDisplays / nn::oe::GetDefaultDisplayResolution on a Switch 2 SDK (spec: Ounce in sdk / subsdk*, as loader.c dm_sdk_ounce reads them);
+#             ue:<name>|<name>: main registers at least one of these Unreal console variables (main.ue_vars.tsv, which machlator/translate/nxuecvar.py writes for a game made on the device; no file: none), which hle_uecvar.c can lower;
 #             platform:<ios | mac>: the app's platform (SETTINGS_PLATFORM, ios when unset), for a switch only that platform's front end reads
 #   section   Game, Controls or Performance: a heading on the single settings screen. Rows appear in table order within each section
 #             Reset to tested defaults clears all launcher choices; values fixed by an env file stay
@@ -53,6 +54,13 @@ DM_SW2	toggle	-	0	always	Controls	Switch 2 controllers	Plays Joy-Con 2 and Pro C
 DM_NETWORK	toggle	lan/off	0	always	Controls	LAN play	Finds other players on the same Wi-Fi. For Ethernet, enter peer addresses. The system asks for local network access when this is turned on. If a player does not appear, add their address.	level=basic
 DM_MIC	toggle	-	0	mac-mic	Controls	Microphone	Lets the game hear your microphone. macOS asks for access when you launch with this enabled.	level=basic
 DM_MIC_GAIN	range	1:8:0.5	1	mac-mic	Controls	Microphone gain		needs=DM_MIC=1
+DM_UE_RESOLUTION	choice	game=As in the game,85=85%,75=75%,65=65%,50=50%	game	ue:r.ScreenPercentage	Performance	3D picture size	Fewer pixels in the 3D picture, the menus stay sharp: less work and heat for the graphics chip, a softer picture.
+DM_UE_SHADOWS	choice	game=As in the game,low=Low,off=Off	game	ue:r.ShadowQuality|r.Shadow.DistanceScale|r.Shadow.RadiusThreshold|r.Shadow.CSM.MaxCascades	Performance	Shadows	Low: shadows end nearer and small things throw none.
+DM_UE_FOG	choice	game=As in the game,off=Off	game	ue:r.VolumetricFog	Performance	Volumetric fog	Off: no light shafts in the fog; the plain fog stays.
+DM_UE_TRANSLUCENCY	choice	game=As in the game,low=Low,off=Off	game	ue:r.TranslucentLightingVolume|r.TranslucencyVolumeBlur	Performance	Light in smoke and glass	Low: the light is not smoothed. Off: lamps do not light smoke and other see-through things, which can look darker.
+DM_UE_AO	choice	game=As in the game,off=Off	game	ue:r.AmbientOcclusionLevels	Performance	Ambient occlusion	Off: no soft shading in corners.
+DM_UE_REFLECTIONS	choice	game=As in the game,off=Off	game	ue:r.SSR.Quality	Performance	Screen space reflections	Off: water and floors reflect less.
+DM_UE_EFFECTS	choice	game=As in the game,off=Off	game	ue:r.MotionBlurQuality|r.DepthOfFieldQuality|r.LensFlareQuality|r.SceneColorFringeQuality|r.LightShaftQuality	Performance	Lens effects	Off: no motion blur, depth of field, lens flares, colour fringes or light shafts, as far as the game has them.
 DM_PRESENT_SNAP	toggle	-	DM_GAME_PRESENT_SNAP	gfxapi:nvn	Performance	Frame buffering	Up to one frame more display latency.
 DM_PSO_MTL4	toggle	-	1	gfxapi:nvn	Performance	Metal 4 pipelines	Keeps a pipeline archive; uses more memory.
 DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first start waits a few minutes for it, once.	needs=DM_PSO_MTL4=1

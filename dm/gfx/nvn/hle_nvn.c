@@ -615,7 +615,7 @@ static int dirty_upload_on(void) {
 }
 static uintptr_t ft_page_size(void) {
     static uintptr_t pg;
-    if (__builtin_expect(!pg, 0)) pg = (uintptr_t)getpagesize();
+    if (__builtin_expect(!pg, 0)) pg = nvn_dirty_page();
     return pg;
 }
 // Writes beside a registered texture. The tracker marks whole host pages (16 KB) dirty, and a texture's storage need not start or end on one: its first and last pages

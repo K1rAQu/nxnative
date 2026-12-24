@@ -90,6 +90,24 @@ static NSDictionary *live_known(NSString *key) {
     return stage && [@[@"vertex", @"pixel", @"compute", @"geometry", @"hull", @"domain", @"task", @"mesh"] containsObject:stage] ? @{@"stage": stage, @"directory": directory} : nil;
 }
 
+// A stage that needs no wait: translated in this run, or in an earlier one by the library. nil while it is being translated, when it was refused, and when nothing is known of it.
+// The prewarm (warm_map_stage) and the parallel library load (shader_prefetch_rest) ask here: the shader map of a game made on the device is empty
+static NSDictionary<NSString *, NSString *> *live_ready(NSString *key) {
+    live_configure();
+    if (!g_live_shaders || key.length != 16) return nil;
+    dm_host_mutex_lock(&g_live_mu);
+    id entry = g_live_shaders[key];
+    if (!entry) {
+        pthread_mutex_unlock(&g_live_mu);
+        NSDictionary *known = live_known(key);
+        dm_host_mutex_lock(&g_live_mu);
+        entry = g_live_shaders[key];
+        if (!entry && known) { g_live_shaders[key] = known; entry = known; }
+    }
+    pthread_mutex_unlock(&g_live_mu);
+    return [entry isKindOfClass:NSDictionary.class] ? entry : nil;
+}
+
 static NSDictionary *live_build(LiveJob *job) {
     NSString *key = job->key;
     NSString *pattern = [NSTemporaryDirectory() stringByAppendingPathComponent:@"nxnative-nvn.XXXXXX"];
@@ -239,5 +257,6 @@ static int live_compile(NSString *key, const NVNshaderData *sd, NSData *drawn_wi
 }
 #else
 static NSDictionary *live_lookup(__unused NSString *key) { return nil; }
+static NSDictionary<NSString *, NSString *> *live_ready(__unused NSString *key) { return nil; }
 static NSString *live_artifact(__unused NSString *name) { return nil; }
 #endif
