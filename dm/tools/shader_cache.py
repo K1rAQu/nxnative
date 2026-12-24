@@ -13,6 +13,7 @@
 # Not part of the translation chain: it decides no output (dmsh_chain.py), like dmsh_mtlcache.py.
 import contextlib, fcntl, hashlib, json, multiprocessing, os, re, shutil, sqlite3, sys, tarfile, threading, time
 from pathlib import Path
+from urllib.parse import quote
 
 _TOOLS = str(Path(__file__).resolve().parent)
 if _TOOLS not in sys.path: sys.path.insert(0, _TOOLS)
@@ -65,6 +66,11 @@ def _get_sql(v2, with_hash=False):
     return f'SELECT {cols} FROM entry e JOIN blob b ON b.id=e.blob WHERE e.name=?'
 
 
+def _read_only_uri(path):
+    """SQLite's name for a file that is only read. Not Path.as_uri: Python 3.14 imports urllib.request for it, which on macOS needs _scproxy, a module NxNative's own Python leaves out"""
+    return 'file://' + quote(os.fsencode(Path(path).resolve())) + '?mode=ro'
+
+
 def generations(folder):
     """The compile cache files of a cache folder, newest first (by when each was last written): cas-<chain>.db, then cas.db"""
     folder = os.fspath(folder)
@@ -89,7 +95,7 @@ class _ReadOnly:
         for p in map(os.fspath, paths):
             if not os.path.isfile(p): continue
             try:
-                db = sqlite3.connect(Path(p).resolve().as_uri() + '?mode=ro', uri=True, timeout=WAIT, check_same_thread=False, isolation_level=None)
+                db = sqlite3.connect(_read_only_uri(p), uri=True, timeout=WAIT, check_same_thread=False, isolation_level=None)
                 cols = _blob_cols(db)
                 self._v2[db] = True if 'payload' in cols else False if 'data' in cols else None
                 self.dbs.append((p, db))
@@ -284,7 +290,7 @@ class Store(_Files):
             if me != self.opener and self.wal and not self.outer and not self.db.in_transaction:
                 reader = self.readers.get(me)
                 if reader is None:
-                    try: db = sqlite3.connect(Path(self.path).resolve().as_uri() + '?mode=ro', uri=True, timeout=WAIT, check_same_thread=False, isolation_level=None)
+                    try: db = sqlite3.connect(_read_only_uri(self.path), uri=True, timeout=WAIT, check_same_thread=False, isolation_level=None)
                     except sqlite3.Error: pass
                     else: reader = self.readers[me] = (db, threading.RLock())
                 if reader: reader[1].acquire()   # reserve under the registry lock: recovery cannot retire it before the query begins

@@ -107,16 +107,20 @@ def settings(text, address):
 
 
 _shaders = None
+_broken = -1e9   # when the translator last could not be started
+AGAIN = 10         # seconds until the next try: a game asks for thousands of shaders, and each try costs a tenth of a second of a core
 _count = [0, 0.0]
 
 
 def shader(library_folder, profile, cache, chain, folder, key, worker):
     """The engine's request (nxshaders.request) → 0 when it is answered. worker: which of host.c's threads this is, each with an interpreter and a folder of its own"""
-    global _shaders
-    import nxshaders
+    global _shaders, _broken
     try:
+        import nxshaders
         if _shaders is None or _shaders.chain != chain:
+            if time.monotonic() - _broken < AGAIN: return 1
             lib = Path(library_folder)
+            _broken = time.monotonic()
             _shaders = nxshaders.Shaders(nxshaders.Programs(lib / f'libdmsh_xlate{SUFFIX}', lib / f'libspirv_cross_nx{SUFFIX}'), profile, Path(cache) / f'work{worker or ""}', chain)
         t = time.monotonic()
         r = nxshaders.request(_shaders, cache, folder, key)

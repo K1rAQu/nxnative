@@ -71,6 +71,8 @@ jobs:
           head -20 known.log unknown.log
           grep -q 'profile: 0100000000010000 (Super Mario Odyssey)' known.log
           grep -q 'no profile for title 0000000000000000' unknown.log
+      - name: Try the rule of the shader screen
+        run: cc -std=gnu11 -Wall -Wextra -Werror dm/gfx/tests/t_live_wait.c -o "$RUNNER_TEMP/t_live_wait" && "$RUNNER_TEMP/t_live_wait"
       # The packages and keys of this test are made up by the test itself
       - name: Try the unpacking library
         run: |
@@ -80,6 +82,7 @@ jobs:
           "$RUNNER_TEMP/python/bin/python3" -m pip install --quiet --disable-pip-version-check --only-binary :all: cryptography
           "$RUNNER_TEMP/python/bin/python3" machlator/unpack/test_unpack.py machlator/dist/NxNative.app/Contents/Frameworks/libnxunpack.dylib
           PYTHONPATH=machlator/dist/NxNative.app/Contents/Resources/translate/python/packages "$RUNNER_TEMP/python/bin/python3" machlator/translate/test_nup.py   # with the app's own lz4
+          "$RUNNER_TEMP/python/bin/python3" machlator/translate/test_older_cache.py machlator/dist/NxNative.app/Contents/Frameworks machlator/dist/NxNative.app/Contents/Resources/translate   # with the app's own Python library
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: NxNative-Machlator
