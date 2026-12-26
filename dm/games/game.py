@@ -234,6 +234,8 @@ def header_one(g):
     if g.get('tex_flush_upload', ''): print(f'{g.id}: tex_flush_upload is ignored: host flush upload is on for every game with GPU-write checks', file=sys.stderr)
     if g.get('tex_copy_staging', ''): print(f'{g.id}: tex_copy_staging is ignored: submit-time buffer-to-texture snapshots cover CPU staging', file=sys.stderr)
     if g.get('tex_dirty_upload', ''): print(f'{g.id}: tex_dirty_upload is ignored: host dirty-page texture upload is on for every game (DM_NVN_DIRTY_UPLOAD=0 turns it off)', file=sys.stderr)
+    dsr = g.get('dlss_shown', 'network')   # how much of a DLSS output the game reads: the network's whole output, or its input's size times the method's factor (nvn_dlss_region.h; DM_NVN_DLSS_SHOWN overrides): network / input
+    if dsr not in ('network', 'input'): sys.exit(f'{g.id}: dlss_shown must be network or input: {dsr}')
     iw = g.get('invalidate_wait', 'off')   # InvalidateMappedRange waits for overlapping queued GPU writes (nvn_queue.inc; DM_NVN_INVALIDATE_WAIT overrides): on / off
     if iw not in ('on', 'off'): sys.exit(f'{g.id}: invalidate_wait must be on or off: {iw}')
     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
@@ -307,6 +309,7 @@ def header_one(g):
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
          f'#define DM_GAME_INVALIDATE_WAIT {int(iw == "on")}',
+         f'#define DM_GAME_DLSS_SHOWN_INPUT {int(dsr == "input")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
          '']

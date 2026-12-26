@@ -317,29 +317,32 @@ int main(void) { @autoreleasepool {
         fill(tex_mtl(&sdep), MTLClearColorMake(0, 0, 0, 0), 1);
         fill(tex_mtl(&smot), MTLClearColorMake(0, 0, 0, 0), 0);
         const float sent[4] = {0.9f, 0.1f, 0.2f, 0.75f};
-        for (int mode = 0; mode < 3; mode++) {
+        for (int mode = 0; mode < 5; mode++) {
+            // modes 3 and 4: a 256x144 input whose game reads only 512x288 of the 768x432 output (nvn_dlss_region.h), through the scaler and through the stand-in
+            const int small = mode >= 3; const unsigned CW = small ? 256 : IW, CH = small ? 144 : IH, RW = small ? 512 : OW, RH = small ? 288 : OH;
             // mode 0: native sub-output at (0,0); mode 1: pre-27 staged output at (64,32); mode 2: bilinear fallback at (0,0)
             const int dx = mode == 1 ? 64 : 0, dy = mode == 1 ? 32 : 0;
             fill(tex_mtl(&sout), MTLClearColorMake(sent[0], sent[1], sent[2], sent[3]), 0);
-            p_dlss sc_sub = {.tex = {&scol, mode == 2 ? NULL : &sdep, mode == 2 ? NULL : &smot, &sout, NULL},
-                             .net = (uint64_t)(30 + mode), .iw = IW, .ih = IH, .ow = OW, .oh = OH,
-                             .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_MV_LOWRES | DLSS_F_DEPTH_INVERTED, .reset = 1};
+            p_dlss sc_sub = {.tex = {&scol, mode == 2 || mode == 4 ? NULL : &sdep, mode == 2 || mode == 4 ? NULL : &smot, &sout, NULL},
+                             .net = (uint64_t)(30 + mode), .iw = (int32_t)CW, .ih = (int32_t)CH, .ow = OW, .oh = OH,
+                             .mv = {1, 1}, .pre_exposure = 1, .flags = dlss_shown_flags(DLSS_F_MV_LOWRES | DLSS_F_DEPTH_INVERTED, small ? 2 : 0), .reset = 1};
             sc_sub.base[DLSS_OUTPUT][0] = dx; sc_sub.base[DLSS_OUTPUT][1] = dy;
             if (mode == 1) g_dlss_no_native_subout = 1;
             mtl_sub_begin(); dlss_eval(&sc_sub);
             CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(),
-                  mode == 0 ? "native sub-output submission completes" : mode == 1 ? "staged sub-output submission completes" : "bilinear sub-output submission completes");
+                  mode == 0 ? "native sub-output submission completes" : mode == 1 ? "staged sub-output submission completes" : mode == 2 ? "bilinear sub-output submission completes" : "shown-region submission completes");
             if (mode == 1) g_dlss_no_native_subout = 0;
             float *outp = readback(tex_mtl(&sout));
             // Check 3 interior points in the output subrectangle (25%, 50%, 75%) and 1 outside point (past right/bottom edge)
-            const unsigned mx = (unsigned)dx + OW / 2, my = (unsigned)dy + OH / 2;
-            const unsigned qx = (unsigned)dx + OW * 3 / 4, qy = (unsigned)dy + OH * 3 / 4;
-            const unsigned ox = (unsigned)dx + OW + 8, oy = (unsigned)dy + OH + 8;
+            const unsigned mx = (unsigned)dx + RW / 2, my = (unsigned)dy + RH / 2;
+            const unsigned qx = (unsigned)dx + RW * 3 / 4, qy = (unsigned)dy + RH * 3 / 4;
+            const unsigned ox = (unsigned)dx + RW + 8, oy = (unsigned)dy + RH + 8;
             const float *pm = outp + 4 * ((size_t)my * TW + mx);
             const float *pq = outp + 4 * ((size_t)qy * TW + qx);
             const float *po = outp + 4 * ((size_t)oy * TW + ox);
-            const int mid_ok = fabsf(pm[0] - 0.50f) < 0.03f && fabsf(pm[1] - 0.50f) < 0.03f && fabsf(pm[2] - 0.25f) < 0.03f && fabsf(pm[3] - 0.50f) < 0.01f;
-            const int q3_ok = fabsf(pq[0] - 0.75f) < 0.03f && fabsf(pq[1] - 0.75f) < 0.03f && fabsf(pq[2] - 0.25f) < 0.03f && fabsf(pq[3] - 0.50f) < 0.01f;
+            const float gs = (float)CW / (float)IW;   // the gradient runs over the full input: a smaller one holds its first part
+            const int mid_ok = fabsf(pm[0] - 0.50f * gs) < 0.03f && fabsf(pm[1] - 0.50f * gs) < 0.03f && fabsf(pm[2] - 0.25f) < 0.03f && fabsf(pm[3] - 0.50f) < 0.01f;
+            const int q3_ok = fabsf(pq[0] - 0.75f * gs) < 0.03f && fabsf(pq[1] - 0.75f * gs) < 0.03f && fabsf(pq[2] - 0.25f) < 0.03f && fabsf(pq[3] - 0.50f) < 0.01f;
             const int out_ok = fabsf(po[0] - sent[0]) < 0.01f && fabsf(po[1] - sent[1]) < 0.01f && fabsf(po[2] - sent[2]) < 0.01f && fabsf(po[3] - sent[3]) < 0.01f;
             int top_ok = 1;
             if (mode == 1) {
@@ -349,8 +352,8 @@ int main(void) { @autoreleasepool {
             if (!(mid_ok && q3_ok && out_ok && top_ok))
                 fprintf(stderr, "sub-output mode %d: mid=(%.3f,%.3f,%.3f,%.3f) q3=(%.3f,%.3f,%.3f,%.3f) outside=(%.3f,%.3f,%.3f,%.3f)\n",
                         mode, pm[0], pm[1], pm[2], pm[3], pq[0], pq[1], pq[2], pq[3], po[0], po[1], po[2], po[3]);
-            CHECK(mid_ok && q3_ok, mode == 0 ? "native sub-output maps gradient and alpha across ow x oh" : mode == 1 ? "staged sub-output maps gradient and alpha across offset ow x oh" : "bilinear fallback maps gradient and alpha across ow x oh");
-            CHECK(out_ok && top_ok, mode == 0 ? "native sub-output leaves pixels outside ow x oh untouched" : mode == 1 ? "staged sub-output leaves pixels outside offset ow x oh untouched" : "bilinear fallback leaves pixels outside ow x oh untouched");
+            CHECK(mid_ok && q3_ok, mode == 0 ? "native sub-output maps gradient and alpha across ow x oh" : mode == 1 ? "staged sub-output maps gradient and alpha across offset ow x oh" : small ? "the shown region holds the whole picture and its alpha" : "bilinear fallback maps gradient and alpha across ow x oh");
+            CHECK(out_ok && top_ok, mode == 0 ? "native sub-output leaves pixels outside ow x oh untouched" : mode == 1 ? "staged sub-output leaves pixels outside offset ow x oh untouched" : small ? "pixels outside the shown region stay untouched" : "bilinear fallback leaves pixels outside ow x oh untouched");
             if (mode == 1) {
                 const dlss_scaler *s31 = NULL;
                 for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].sc && g_dlss[i].net == 31) s31 = &g_dlss[i];

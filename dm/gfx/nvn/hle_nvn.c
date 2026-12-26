@@ -5479,7 +5479,9 @@ NVN_NOPROTO(nvnCommandBufferEvaluateDlss, void, NVNcommandBuffer *c, const dlss_
         o->tex[k] = tex_snap(o, SNAP_OFF(p_dlss), k, p->tex[k], (uint64_t)__builtin_return_address(0));
         memcpy(o->base[k], p->base[k], sizeof o->base[k]);
     }
-    o->net = n->serial; o->iw = p->iw; o->ih = p->ih; o->ow = n->b.w; o->oh = n->b.h; o->flags = n->b.flags;
+    // DM_NVN_DLSS_SHOWN over the profile's dlss_shown: 1 = the game reads its input's size times the method's factor of the output, 0 = the network's whole output
+    static int shown = -1; if (shown < 0) { const char *e = getenv("DM_NVN_DLSS_SHOWN"); shown = e && *e ? atoi(e) != 0 : DM_GAME_DLSS_SHOWN_INPUT; }
+    o->net = n->serial; o->iw = p->iw; o->ih = p->ih; o->ow = n->b.w; o->oh = n->b.h; o->flags = dlss_shown_flags(n->b.flags, shown ? dlss_factor(n->b.method) : 0);
     memcpy(o->mv, p->mv, sizeof o->mv); memcpy(o->jitter, p->jitter, sizeof o->jitter); o->pre_exposure = p->pre_exposure; o->reset = p->reset != 0;
 }
 // NVN2 push constants: (command buffer, block, byte offset, size, data). The bytes form a constant block of the graphics stages or of compute, which their shaders read

@@ -2295,6 +2295,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `make -C dm/gfx/tests GAME=0400F5802371E000 check_t_dlss_scaler check_t_dlss_mfx`: `t_dlss_scaler` verifies `nvnDlssNetworkResize`, `1536×864` scaler sizing and scale bounds inside `1920×1080` textures, and downscale fallback; `t_dlss_mfx` verifies RGB gradient mapping, alpha preservation, and untouched exterior pixels for native macOS 27+ sub-output, pre-27 staged offset sub-output (`g_dlss_no_native_subout`), and the bilinear fallback across encoding-thread off/on, `DM_NVN_BARRIER=game`, and `DM_NVN_DLSS_QUEUE=0`.
 - **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#found-on-this-game) (issue #3984, handheld mode `DM_OPMODE=0`: `1024×576` → `1536×864` in `1920×1080` textures).
 
+### DLSS output read only in part at a small input
+
+- **Symptom:** in *ELDEN RING Tarnished Edition* in handheld mode on a phone (Machlator), the 3D scene jumps between its right size and one 1.5 times larger, cut off at the right and below, while the interface over it stays in place.
+- **Cause:** the game's dynamic resolution lowers the DLSS input from `1024x576` to `512x288` under load, which a Mac fast enough never shows. Its last pass then reads `1024x576` of the network's `1536x864` output: the input's size times the method's factor (method 0: 2), no more than the network has. The replay filled the whole `1536x864` at every input. Measured on 60 pictures of five runs by laying the picture before and after that pass over each other: 1.00 at `1024x576`, 1.50 at `512x288`; the steps between were not measured.
+- **Fix:** profile key `dlss_shown input` (`DM_GAME_DLSS_SHOWN_INPUT`; `DM_NVN_DLSS_SHOWN=0/1` overrides), only for the game it was seen in. `nvnCommandBufferEvaluateDlss` puts the factor into the upper bits of the record's flags, `dlss_shown_region` (`nvn_dlss_region.h`) makes the part from it, and `dlss_eval` lets the scaler fill a texture of the network's size and draws that into the part. The scaler stays one for all sizes, so its history lives through the steps.
+- **Check:** `dm/gfx/tests/t_dlss_region.c` (the rule, on any system); `make -C dm/gfx/tests GAME=0400F5802371E000 check_t_dlss_mfx` (modes 3 and 4 of the sub-output block).
+- **Found on:** ELDEN RING Tarnished Edition (`0400F5802371E000`, 1.0.1), handheld mode, Adreno 840 through Machlator.
+
 ### The DLSS network resized
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnDlssNetworkResize (x0=… x1=0x300 x2=0x1b0)` at the title.

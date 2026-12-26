@@ -33885,28 +33885,29 @@ enum { DLSS_F_MV_LOWRES = 1 << 1, DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EX
 // draw the input alpha over its output with an alpha-only write mask. The pipeline and argument table are host objects used only inside rec_cb_block, on the real command buffer.
 static id<MTL4ArgumentTable> g_dlss_alpha_at;
 static id<MTLSamplerState> g_dlss_alpha_samp;
-static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
-    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *cache; static id<MTLFunction> vf, ff; static int failed;
+// shown: the pipeline that draws the scaler's whole output smaller, all channels (dlss_eval's shown region), with the same table and sampler
+static id<MTLRenderPipelineState> dlss_draw_pso(MTLPixelFormat pf, int shown) {
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *cache; static id<MTLFunction> vf, ff, fc; static int failed;
     if (failed) return nil;
     if (!cache) {
         NSError *e = nil; id<MTLLibrary> lib = host_lib("copy", &e);
-        vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fsa"];
+        vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fsa"]; fc = [lib newFunctionWithName:@"fs"];
         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1;
         g_dlss_alpha_at = [g_dev newArgumentTableWithDescriptor:ad error:&e];
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; sd.supportArgumentBuffers = YES;
         g_dlss_alpha_samp = [g_dev newSamplerStateWithDescriptor:sd];
-        if (!vf || !ff || !g_dlss_alpha_at || !g_dlss_alpha_samp) {
+        if (!vf || !ff || !fc || !g_dlss_alpha_at || !g_dlss_alpha_samp) {
             failed = 1; MLOG("[RED] DLSS: cannot create the alpha-preserving pass: %s; scaling bilinearly", e.localizedDescription.UTF8String); return nil;
         }
         cache = [NSMutableDictionary dictionary];
     }
-    NSNumber *key = @(pf); id<MTLRenderPipelineState> ps = cache[key];
+    NSNumber *key = @(pf * 2 + !!shown); id<MTLRenderPipelineState> ps = cache[key];
     if (!ps) {
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = vf; pd.fragmentFunction = ff;
-        pd.colorAttachments[0].pixelFormat = pf; pd.colorAttachments[0].writeMask = MTLColorWriteMaskAlpha;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = vf; pd.fragmentFunction = shown ? fc : ff;
+        pd.colorAttachments[0].pixelFormat = pf; pd.colorAttachments[0].writeMask = shown ? MTLColorWriteMaskAll : MTLColorWriteMaskAlpha;
         NSError *e = nil; ps = dev_rps(pd, &e);
-        if (!ps) { MLOG("[RED] DLSS: cannot create the alpha-only pipeline for output format %lu: %s; scaling bilinearly", (unsigned long)pf, e.localizedDescription.UTF8String); return nil; }
+        if (!ps) { MLOG("[RED] DLSS: cannot create the %s pipeline for output format %lu: %s; scaling bilinearly", shown ? "shown-region" : "alpha-only", (unsigned long)pf, e.localizedDescription.UTF8String); return nil; }
         cache[key] = ps;
     }
     return ps;
@@ -34327,8 +34328,19 @@ static void dlss_eval(const p_dlss *c) {
     static int bilinear = -1; if (bilinear < 0) { const char *be = getenv("DM_NVN_DLSS_BILINEAR"); bilinear = be && atoi(be); if (bilinear) MLOG("DM_NVN_DLSS_BILINEAR: DLSS drawn bilinear (diagnostic)"); }
     dlss_scaler *e = dep && mot && !bilinear ? dlss_scaler_for(c, col, dep, mot, out, bias, iw, ih) : NULL;
     int keep_alpha = (mtl_pf_chmask(out.pixelFormat) & 8) != 0;
-    id<MTLRenderPipelineState> alpha_ps = e && keep_alpha ? dlss_alpha_pso(out.pixelFormat) : nil;
+    id<MTLRenderPipelineState> alpha_ps = e && keep_alpha ? dlss_draw_pso(out.pixelFormat, 0) : nil;
     if (e && keep_alpha && !alpha_ps) e = NULL;   // a bilinear draw preserves all channels; never accept MetalFX's opaque output when alpha cannot be restored
+    // The part of the output the game reads. The scaler keeps the network's size, and with it its history, through every step of a dynamic resolution (one made for each size would
+    // start over at each step); its picture is then drawn into that part
+    uint32_t rw, rh;
+    {
+        NSUInteger ow, oh; dlss_output_size(c, out, &ow, &oh); dlss_shown_region(c->flags, (uint32_t)iw, (uint32_t)ih, (uint32_t)ow, (uint32_t)oh, &rw, &rh);
+        static int once; if ((rw < ow || rh < oh) && !once++) MLOG("DLSS: with an input of %lux%lu the game reads %ux%u of the %lux%lu output; the picture is drawn into that part (DM_NVN_DLSS_SHOWN=0: into all of it)",
+                                                                   (unsigned long)iw, (unsigned long)ih, rw, rh, (unsigned long)ow, (unsigned long)oh);
+    }
+    const int shown = e && (rw < e->sc.outputWidth || rh < e->sc.outputHeight);
+    id<MTLRenderPipelineState> shown_ps = shown ? dlss_draw_pso(out.pixelFormat, 1) : nil;
+    if (shown && !shown_ps) e = NULL;
     p_dlss a = *c;
     int native_subout = 0;
     if (DM_MFX27 && !g_dlss_no_native_subout) {
@@ -34339,13 +34351,14 @@ static void dlss_eval(const p_dlss *c) {
         NSUInteger sow = e->sc.outputWidth, soh = e->sc.outputHeight;
         int dx = a.base[DLSS_OUTPUT][0], dy = a.base[DLSS_OUTPUT][1];
         int full = !dx && !dy && sow == out.width && soh == out.height;
-        if (!native_subout && !full) {
+        if (shown || (!native_subout && !full)) {
+            const MTLTextureUsage stage_use = e->sc.outputTextureUsage | (shown ? MTLTextureUsageShaderRead : 0);
             if (dx >= 0 && dy >= 0 && (NSUInteger)dx + sow <= out.width && (NSUInteger)dy + soh <= out.height &&
                 out.textureType == MTLTextureType2D && out.sampleCount == 1 && !mtl_fmt_block(out.pixelFormat)) {
-                if (!e->out_stage || e->out_stage.pixelFormat != out.pixelFormat || e->out_stage.width != sow || e->out_stage.height != soh) {
+                if (!e->out_stage || e->out_stage.pixelFormat != out.pixelFormat || e->out_stage.width != sow || e->out_stage.height != soh || (e->out_stage.usage & stage_use) != stage_use) {
                     if (e->out_stage) defer_obj_release(e->out_stage);
                     MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out.pixelFormat width:sow height:soh mipmapped:NO];
-                    od.storageMode = MTLStorageModePrivate; od.usage = e->sc.outputTextureUsage;
+                    od.storageMode = MTLStorageModePrivate; od.usage = stage_use;
                     e->out_stage = [g_dev newTextureWithDescriptor:od];
                     if (e->out_stage) { e->out_stage.label = @"DLSS staged output"; res_add(e->out_stage); res_commit(); }
                 }
@@ -34378,10 +34391,9 @@ static void dlss_eval(const p_dlss *c) {
         }
     }
     if (!e) {
-        NSUInteger ow, oh; dlss_output_size(c, out, &ow, &oh);
-        int full = !c->base[DLSS_OUTPUT][0] && !c->base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
+        int full = !c->base[DLSS_OUTPUT][0] && !c->base[DLSS_OUTPUT][1] && rw == out.width && rh == out.height;
         if (!full) ua_before_read(c->tex[DLSS_OUTPUT], out);
-        NVNcopyRegion sr = {c->base[DLSS_COLOR][0], c->base[DLSS_COLOR][1], 0, (int)iw, (int)ih, 1}, dr = {c->base[DLSS_OUTPUT][0], c->base[DLSS_OUTPUT][1], 0, (int)ow, (int)oh, 1};
+        NVNcopyRegion sr = {c->base[DLSS_COLOR][0], c->base[DLSS_COLOR][1], 0, (int)iw, (int)ih, 1}, dr = {c->base[DLSS_OUTPUT][0], c->base[DLSS_OUTPUT][1], 0, (int)rw, (int)rh, 1};
         if (!(out.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(out.pixelFormat) && !fmt_int_or_ds(out.pixelFormat)) out = tex_upgrade(c->tex[DLSS_OUTPUT], out, MTLTextureUsageRenderTarget, out.pixelFormat);
         if (!copy_t2t_draw(col, out, 0, 0, 0, 0, &sr, &dr, 1, 0)) { static int once; if (!once++) MLOG("[RED] DLSS: the bilinear stand-in could not draw format %lu into format %lu", (unsigned long)col.pixelFormat, (unsigned long)out.pixelFormat); }
         else ua_note_write(c->tex[DLSS_OUTPUT], out, 0, 0);
@@ -34390,7 +34402,7 @@ static void dlss_eval(const p_dlss *c) {
     id<MTL4FXTemporalScaler> sc = e->sc;
     id<MTLTexture> sc_out = stage_out ? e->out_stage : out;
     MTLTextureUsage col_use = sc.colorTextureUsage | (keep_alpha ? MTLTextureUsageShaderRead : 0);
-    MTLTextureUsage out_use = (stage_out ? 0 : sc.outputTextureUsage) | (keep_alpha ? MTLTextureUsageRenderTarget : 0);
+    MTLTextureUsage out_use = (stage_out ? 0 : sc.outputTextureUsage) | (keep_alpha || shown ? MTLTextureUsageRenderTarget : 0);
     if ((col.usage & col_use) != col_use) col = tex_upgrade(c->tex[DLSS_COLOR], col, col_use, col.pixelFormat);
     if ((dep.usage & sc.depthTextureUsage) != sc.depthTextureUsage) dep = tex_upgrade(c->tex[DLSS_DEPTH], dep, sc.depthTextureUsage, dep.pixelFormat);
     if ((mot.usage & sc.motionTextureUsage) != sc.motionTextureUsage) mot = tex_upgrade(c->tex[DLSS_MOTION], mot, sc.motionTextureUsage, mot.pixelFormat);
@@ -34431,12 +34443,20 @@ static void dlss_eval(const p_dlss *c) {
         } else {
             alpha_po = arena_alloc(48, &alpha_pb);
             float *p = (float *)((uint8_t *)alpha_pb.contents + alpha_po);
-            p[0] = sx; p[1] = sy; p[2] = (float)iw / ow; p[3] = (float)ih / oh;
+            p[0] = sx; p[1] = sy; p[2] = (float)iw / rw; p[3] = (float)ih / rh;
             p[4] = dx; p[5] = dy; p[6] = col.width; p[7] = col.height;
             p[8] = sx + 0.5f; p[9] = sy + 0.5f; p[10] = sx + iw - 0.5f; p[11] = sy + ih - 0.5f;
         }
     }
-    int dlss_full = !a.base[DLSS_OUTPUT][0] && !a.base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
+    id<MTLBuffer> shown_pb = nil; size_t shown_po = 0;
+    if (shown) {   // the whole staged picture into rw x rh at the output's corner
+        shown_po = arena_alloc(48, &shown_pb);
+        float *p = (float *)((uint8_t *)shown_pb.contents + shown_po);
+        p[0] = 0; p[1] = 0; p[2] = (float)ow / rw; p[3] = (float)oh / rh;
+        p[4] = a.base[DLSS_OUTPUT][0]; p[5] = a.base[DLSS_OUTPUT][1]; p[6] = ow; p[7] = oh;
+        p[8] = 0.5f; p[9] = 0.5f; p[10] = ow - 0.5f; p[11] = oh - 0.5f;
+    }
+    int dlss_full = !a.base[DLSS_OUTPUT][0] && !a.base[DLSS_OUTPUT][1] && rw == out.width && rh == out.height;
     if (!dlss_full) ua_before_read(c->tex[DLSS_OUTPUT], out);
     fam_prepare_write(out, dlss_full);
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
@@ -34460,7 +34480,7 @@ static void dlss_eval(const p_dlss *c) {
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
         sc.reset = reset;
         [sc encodeToCommandBuffer:cb];
-        if (stage_out) {
+        if (stage_out && !shown) {
             id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
             [ce copyFromTexture:sc_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -34469,17 +34489,24 @@ static void dlss_eval(const p_dlss *c) {
             [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
             [ce endEncoding];
         }
-        if (keep_alpha) {
+        if (keep_alpha || shown) {
             MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
             rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
             [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
             [en setArgumentTable:g_dlss_alpha_at atStages:MTLRenderStageFragment];
-            [g_dlss_alpha_at setTexture:col.gpuResourceID atIndex:0]; [g_dlss_alpha_at setSamplerState:g_dlss_alpha_samp.gpuResourceID atIndex:0];
-            [g_dlss_alpha_at setAddress:alpha_pb.gpuAddress + alpha_po atIndex:0];
-            [en setViewport:(MTLViewport){a.base[DLSS_OUTPUT][0], a.base[DLSS_OUTPUT][1], ow, oh, 0, 1}];
-            [en setScissorRect:(MTLScissorRect){(NSUInteger)a.base[DLSS_OUTPUT][0], (NSUInteger)a.base[DLSS_OUTPUT][1], ow, oh}];
-            [en setRenderPipelineState:alpha_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; m4_end(en);
+            [g_dlss_alpha_at setSamplerState:g_dlss_alpha_samp.gpuResourceID atIndex:0];
+            [en setViewport:(MTLViewport){a.base[DLSS_OUTPUT][0], a.base[DLSS_OUTPUT][1], rw, rh, 0, 1}];
+            [en setScissorRect:(MTLScissorRect){(NSUInteger)a.base[DLSS_OUTPUT][0], (NSUInteger)a.base[DLSS_OUTPUT][1], rw, rh}];
+            if (shown) {
+                [g_dlss_alpha_at setTexture:sc_out.gpuResourceID atIndex:0]; [g_dlss_alpha_at setAddress:shown_pb.gpuAddress + shown_po atIndex:0];
+                [en setRenderPipelineState:shown_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            if (keep_alpha) {
+                [g_dlss_alpha_at setTexture:col.gpuResourceID atIndex:0]; [g_dlss_alpha_at setAddress:alpha_pb.gpuAddress + alpha_po atIndex:0];
+                [en setRenderPipelineState:alpha_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            }
+            m4_end(en);
         }
     };
     if (!dlss_queue_encode(encode_scaler)) {
