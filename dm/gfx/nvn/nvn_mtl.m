@@ -29,6 +29,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #endif
 #include "nvn_aniso.h"
 #include "nvn_bits_image.h"
+#include "nvn_row_reads.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_queue.h"
@@ -12741,6 +12742,13 @@ static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err) { 
                     if (retyped) {
                         free(text); text = retyped; bits = [NSData dataWithBytes:ids length:sizeof ids];
                         static _Atomic int told; if (atomic_fetch_add(&told, 1) < 16) MLOG("shader %s: %d images hold packed bits: read and written as uint (DM_NVN_BITS_IMAGES=0 leaves them float)", path.lastPathComponent.UTF8String, images);
+                    }
+                }
+                if (text && sw_mode("DM_NVN_ROW_READS", 1)) {
+                    int reads = 0; char *rows = row_reads_source(text, &textLen, &reads);
+                    if (rows) {
+                        free(text); text = rows;
+                        static _Atomic int told; if (atomic_fetch_add(&told, 1) < 4) MLOG("shader %s: %d numbers of constant buffers are read by their row (DM_NVN_ROW_READS=0 leaves them single)", path.lastPathComponent.UTF8String, reads);
                     }
                 }
                 NSString *source = text ? [[NSString alloc] initWithBytes:text length:textLen encoding:NSUTF8StringEncoding] : nil;

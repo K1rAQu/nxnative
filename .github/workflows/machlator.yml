@@ -75,6 +75,8 @@ jobs:
         run: cc -std=gnu11 -Wall -Wextra -Werror dm/gfx/tests/t_live_wait.c -o "$RUNNER_TEMP/t_live_wait" && "$RUNNER_TEMP/t_live_wait"
       - name: Try the rule for images of packed bits
         run: cc -std=gnu11 -Wall -Wextra -Werror machlator/translate/test_bits_images.c -o "$RUNNER_TEMP/t_bits_images" && "$RUNNER_TEMP/t_bits_images"
+      - name: Try the rule for reads of constant buffers
+        run: cc -std=gnu11 -Wall -Wextra -Werror machlator/translate/test_row_reads.c -o "$RUNNER_TEMP/t_row_reads" && "$RUNNER_TEMP/t_row_reads"
       # The packages and keys of this test are made up by the test itself
       - name: Try the unpacking library
         run: |
