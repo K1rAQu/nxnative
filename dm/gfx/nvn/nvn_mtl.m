@@ -28,6 +28,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include <os/proc.h>   // os_proc_available_memory: for the memory readout line
 #endif
 #include "nvn_aniso.h"
+#include "nvn_bits_image.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_queue.h"
@@ -12710,6 +12711,7 @@ static char *text_file(NSString *path, size_t *n) {
     close(fd); *n = got; return b;
 }
 static char g_lean_tag;   // on a library made from lean_source's text, and on its functions
+static char g_bits_tag;   // on a library whose text got images declared uint (nvn_bits_image.h): their argument ids, one bit each
 @interface FnFull : NSObject { @public NSString *path, *name; id<MTLFunction> fn; int failed; } @end   // on a library: its path; on a function: the whole function beside it
 @implementation FnFull @end
 static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err);
@@ -12733,6 +12735,14 @@ static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err) { 
                 NSString *sourcePath = [[live stringByDeletingPathExtension] stringByAppendingString:@".runtime.metal"];
                 size_t textLen = 0; char *text = text_file(sourcePath, &textLen);
                 int leaned = text && lean && lean_on() && lean_source(text, textLen);
+                NSData *bits = nil;
+                if (text && sw_mode("DM_NVN_BITS_IMAGES", 1)) {
+                    int images = 0; uint64_t ids[BITS_IMAGE_IDS / 64]; char *retyped = bits_images_source(text, &textLen, &images, ids);
+                    if (retyped) {
+                        free(text); text = retyped; bits = [NSData dataWithBytes:ids length:sizeof ids];
+                        static _Atomic int told; if (atomic_fetch_add(&told, 1) < 16) MLOG("shader %s: %d images hold packed bits: read and written as uint (DM_NVN_BITS_IMAGES=0 leaves them float)", path.lastPathComponent.UTF8String, images);
+                    }
+                }
                 NSString *source = text ? [[NSString alloc] initWithBytes:text length:textLen encoding:NSUTF8StringEncoding] : nil;
                 free(text);
                 if (source) {
@@ -12744,6 +12754,7 @@ static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err) { 
                     NSError *error = nil;
                     id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:options error:&error];
                     if (lib && leaned) { FnFull *of = [FnFull new]; of->path = [path copy]; objc_setAssociatedObject(lib, &g_lean_tag, of, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+                    if (lib && bits) objc_setAssociatedObject(lib, &g_bits_tag, bits, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                     return lib_mark_file(lib_tag(compile_done(lib, error, err), lib_digest(source.UTF8String, [source lengthOfBytesUsingEncoding:NSUTF8StringEncoding])), path);
                 }
             }
@@ -13078,6 +13089,11 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
     if (stage == 0 && [j[@"layer_from"] isKindOfClass:[NSDictionary class]]) { o->lay_loc = [j[@"layer_from"][@"loc"] intValue]; o->lay_comp = [[j[@"layer_from"][@"comp"] description] UTF8String][0]; }
     char err[160];
     if (nvn_refl_from_json(j, &o->rf, err, sizeof err)) { MLOG("[RED] shader %s reflection conversion failed: %s", pc.UTF8String, err); return nil; }
+    NSData *bits = objc_getAssociatedObject(lib, &g_bits_tag);   // the reflection says float, the text says uint by now: a texture of another class gets a uint view (img_fit)
+    if (bits) for (int i = 0; i < o->rf.nb; i++) {
+        nvn_rbind *b = &o->rf.b[i];
+        if (b->kind == NVN_RB_IMG && b->dpf == NVN_DPF_FLOAT && b->aid < BITS_IMAGE_IDS && (((const uint64_t *)bits.bytes)[b->aid / 64] >> (b->aid % 64) & 1)) b->dpf = NVN_DPF_UINT;
+    }
     NSString *entry = j[@"entry"]; int ez = 0;   // ez: a vertex shader's entry is its near = 0 one
     o->depth_zero = (uint8_t)(zero != 0);
     if (stage == 0) {
