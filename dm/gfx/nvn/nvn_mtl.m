@@ -32305,6 +32305,85 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
     }
     free(lin); free(part);
 }
+// A texel or a few that the game reads back in every frame, through the same call: the scene's brightness, for the exposure it works out itself (Elden Ring: 1x1 RG32F). The read stops the
+// game's thread until the GPU has done all it was given, the next frame's work included: 22 ms of each frame on a phone under Machlator, and the GPU then runs dry while the game catches up.
+// From the RL_AFTER-th frame in a row on, a thread of its own waits and copies, and the game gets the newest value that has arrived (a frame or two old). One-off reads, and larger ones,
+// wait as before. DM_NVN_READ_LATE=0: every read waits
+enum { RL_N = 4, RL_BYTES = 64, RL_AFTER = 8, RL_GAP = 4 };
+static struct { uint64_t serial, seen; unsigned level, layer; int x, y, w, h, hits, busy, have; size_t wb; uint8_t v[RL_BYTES]; } g_rl[RL_N];   // busy: 1 asked for, 2 being read
+static id<MTLTexture> g_rl_mt[RL_N];
+static pthread_mutex_t g_rl_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_rl_cv = PTHREAD_COND_INITIALIZER;
+uint64_t mtl_present_count(void);
+static int rl_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_READ_LATE"); v = !e || atoi(e) != 0; } return v; }
+static void *rl_main(void *arg) {
+    (void)arg; pthread_setname_np("nvn-read-late");
+    for (;;) @autoreleasepool {
+        int k = -1;
+        pthread_mutex_lock(&g_rl_mu);
+        for (;;) {
+            for (int i = 0; i < RL_N && k < 0; i++) if (g_rl[i].busy == 1) k = i;
+            if (k >= 0) break;
+            pthread_cond_wait(&g_rl_cv, &g_rl_mu);
+        }
+        g_rl[k].busy = 2;   // no other texture takes the slot until this is over
+        id<MTLTexture> mt = g_rl_mt[k]; g_rl_mt[k] = nil;
+        int x = g_rl[k].x, y = g_rl[k].y, w = g_rl[k].w, h = g_rl[k].h; unsigned level = g_rl[k].level, layer = g_rl[k].layer; size_t wb = g_rl[k].wb;
+        pthread_mutex_unlock(&g_rl_mu);
+        mtl_finish_gpu_at(WS_READTEX);
+        id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * (size_t)h options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
+        [b copyFromTexture:mt sourceSlice:layer sourceLevel:level sourceOrigin:MTLOriginMake((NSUInteger)x, (NSUInteger)y, 0) sourceSize:MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1)
+                  toBuffer:buf destinationOffset:0 destinationBytesPerRow:wb destinationBytesPerImage:wb * (size_t)h];
+        enc_b_end(b); [cb commit]; [cb waitUntilCompleted];
+        int ok = cb.status == MTLCommandBufferStatusCompleted;
+        pthread_mutex_lock(&g_rl_mu);
+        if (ok) { memcpy(g_rl[k].v, buf.contents, wb * (size_t)h); g_rl[k].have = 1; }
+        g_rl[k].busy = 0;
+        pthread_mutex_unlock(&g_rl_mu);
+    }
+    return NULL;
+}
+// 1: dst holds the newest value, and the next one is on its way. 0: to be read the usual way; what came goes to rl_took with *slot
+static int rl_read(const tex_t *t, id<MTLTexture> mt, unsigned level, unsigned layer, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t wb, size_t hb, int *slot) {
+    *slot = -1;
+    if (!rl_on() || r->width < 1 || r->height < 1 || wb * hb > RL_BYTES) return 0;
+    uint64_t now = mtl_present_count(); int k = -1, old = -1, got = 0;
+    pthread_mutex_lock(&g_rl_mu);
+    for (int i = 0; i < RL_N; i++) {
+        if (g_rl[i].serial == t->serial && g_rl[i].level == level && g_rl[i].layer == layer && g_rl[i].x == r->xoffset && g_rl[i].y == r->yoffset && g_rl[i].w == r->width && g_rl[i].h == r->height
+            && g_rl[i].wb == wb) k = i;
+        else if (!g_rl[i].busy && (old < 0 || g_rl[i].seen < g_rl[old].seen)) old = i;
+    }
+    if (k < 0 && old >= 0) {
+        k = old; memset(&g_rl[k], 0, sizeof g_rl[k]);
+        g_rl[k].serial = t->serial; g_rl[k].level = level; g_rl[k].layer = layer; g_rl[k].x = r->xoffset; g_rl[k].y = r->yoffset; g_rl[k].w = r->width; g_rl[k].h = r->height; g_rl[k].wb = wb;
+        g_rl[k].seen = now;
+    }
+    if (k >= 0) {
+        if (now - g_rl[k].seen > RL_GAP) { g_rl[k].hits = 0; g_rl[k].have = 0; }   // not read in every frame, or not any more: the value here is an old one
+        else if (now != g_rl[k].seen) g_rl[k].hits++;
+        g_rl[k].seen = now; *slot = k;
+        if (g_rl[k].hits >= RL_AFTER && g_rl[k].have) {
+            for (size_t y = 0; y < hb; y++) memcpy(dst + y * row, g_rl[k].v + y * wb, wb);
+            if (!g_rl[k].busy) { g_rl[k].busy = 1; g_rl_mt[k] = mt; pthread_cond_signal(&g_rl_cv); }
+            got = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_rl_mu);
+    static _Atomic int started;
+    if (got && !atomic_exchange(&started, 1)) {
+        pthread_t th; if (pthread_create(&th, NULL, rl_main, NULL)) MDIE("cannot start the read-back thread"); pthread_detach(th);
+        MLOG("ReadTexels of %dx%d (format %#x) in every frame: read by a thread of its own from here on, the game gets the newest value there is (DM_NVN_READ_LATE=0: it waits for the GPU)",
+             r->width, r->height, t->d.format);
+    }
+    return got;
+}
+static void rl_took(int k, uint64_t serial, const uint8_t *v, size_t bytes) {
+    if (k < 0) return;
+    pthread_mutex_lock(&g_rl_mu);
+    if (g_rl[k].serial == serial && !g_rl[k].busy && bytes == g_rl[k].wb * (size_t)g_rl[k].h) { memcpy(g_rl[k].v, v, bytes); g_rl[k].have = 1; }
+    pthread_mutex_unlock(&g_rl_mu);
+}
 // CPU texture read (ReadTexels): for packaged textures the pool memory is the ground truth, de-layout and read directly; the rest are read back from the MTLTexture by blit (the caller has already waited for the GPU per NVN rules)
 void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     PD("U cpu_read ser=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d dst=%p row=%lu img=%lu", t->serial, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, dst, (unsigned long)row, (unsigned long)img);
@@ -32348,8 +32427,9 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     id<MTLTexture> mt = tex_mtl_(t, &in_storage); AP_E(4);
     if (in_storage) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     if (!mt || !tex_level_ok(mt, level, "CPU readback") || !fam_is_valid(mt)) { memset(dst, 0, img * nz); return; }
+    int rgb3 = rgb3_comp_bytes(t->d.format), late = -1;
+    if (!rgb3 && !is3d && nz == 1 && bw == 1 && bh == 1 && !rb_copy_shift(t, mt) && rl_read(t, mt, level, layer0 + (unsigned)r->zoffset, r, dst, row, wb, hb, &late)) return;
     mtl_finish_gpu_at(WS_READTEX);
-    int rgb3 = rgb3_comp_bytes(t->d.format);
     size_t mwb = rgb3 ? (size_t)r->width * (size_t)rgb3 * 4u : wb;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
@@ -32360,6 +32440,7 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     if (rgb3) rgb3_pack_rows(dst, row, img, (const uint8_t *)buf.contents, mwb, mwb * hb, (size_t)r->width, hb, (size_t)nz, rgb3);
     else for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     int shift = rb_copy_shift(t, mt); if (shift) rb_swap_rows(dst, wb, hb, (size_t)nz, row, img, shift);   // into the guest's order
+    rl_took(late, t->serial, (const uint8_t *)buf.contents, wb * hb);
     }
 }
 // Whether a texture's storage is where the host takes its content from, now or once the CPU writes it: tex_mtl_'s packaged textures (a packaged layout, CPU-written, uploaded) and those
