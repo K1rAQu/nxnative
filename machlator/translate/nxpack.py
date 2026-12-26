@@ -74,6 +74,18 @@ def move(src, dst):
     os.replace(src, dst)
 
 
+ICON = 'icon.jpg'   # the unpacking library's name for it, and its place in the app's Resources
+
+
+def give_icon(app):
+    """Puts the game's icon into an app made before the packing did → whether the app has one"""
+    to = Path(app) / 'Contents/Resources' / ICON
+    if to.is_file(): return True
+    found = sorted(Path(app).parent.glob(f'extract/v*/{ICON}'), key=lambda p: p.stat().st_mtime)
+    if found: shutil.copyfile(found[-1], to)
+    return bool(found)
+
+
 def pack(build, info, code, mods, profile, launcher, want):
     """The app of an unpacked game, whole or not at all → its path. code: the rewritten modules (moved in); mods: their names for the engine; launcher: the program that starts it"""
     build = Path(build); app, part = places(build, info)
@@ -97,12 +109,17 @@ def pack(build, info, code, mods, profile, launcher, want):
     if font: shutil.copyfile(font, dm / 'font/standard.ttf')
     else: print('[YELLOW] no font for the games that ask the console for one', file=sys.stderr)
     if control.is_file(): shutil.copyfile(control, res / 'control.nacp')
+    icon = extract / ICON
+    if icon.is_file(): shutil.copyfile(icon, res / ICON)
+    before = app / 'Contents/Resources/dm/env.txt'   # what the player set for the game prepared before
+    if before.is_file() and not (dm / 'env.txt').is_file(): shutil.copyfile(before, dm / 'env.txt')
     version = info.get('display') or '1.0'
     (c / 'Info.plist').write_bytes(plistlib.dumps({
         'CFBundleName': info.get('name') or info['title'], 'CFBundleDisplayName': info.get('name') or info['title'], 'CFBundleIdentifier': f'org.nxnative.{info["title"].lower()}',
         'CFBundleVersion': version, 'CFBundleShortVersionString': version, 'CFBundlePackageType': 'APPL', 'CFBundleExecutable': LAUNCHER, 'CFBundleInfoDictionaryVersion': '6.0',
         'LSMinimumSystemVersion': '15.0', 'NSHighResolutionCapable': True, 'LSApplicationCategoryType': 'public.app-category.games',
-        'DMTitleID': info['title'].upper(), 'DMLanguage': lang, 'DMModuleFiles': sorted(p.name for p in Path(code).iterdir()), 'NXOnDevice': True}))
+        'DMTitleID': info['title'].upper(), 'DMLanguage': lang, 'DMModuleFiles': sorted(p.name for p in Path(code).iterdir()), 'NXOnDevice': True,
+        **({'CFBundleIconFile': ICON} if icon.is_file() else {})}))
     (c / 'PkgInfo').write_text('APPL????')
     move(romfs, bundle(part, 'GameData') / 'romfs.img')   # from here on the files are the app's; find() knows both places
     if others: move(others, bundle(part, 'GameData') / PROGRAMS)

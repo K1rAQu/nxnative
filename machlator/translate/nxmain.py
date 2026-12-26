@@ -58,12 +58,12 @@ def nup_unpack(text, address):
 
 
 def prepare(text, address):
-    """text: lines of the game's folder (<title ID>_build), the launcher's file and the language wanted; address: the progress → (code, text)"""
+    """text: lines of the game's folder (<title ID>_build), the launcher's file, the language wanted and NxNative's version; address: the progress → (code, text)"""
     import nxcode, nxpack
     say = teller(address)   # its detail while the code is rewritten: the step (nxwatch.STEPS) and the module
     began = time.monotonic()
     try:
-        build, launcher, want = text.split('\n')[:3]
+        build, launcher, want, version = (text.split('\n') + [''])[:4]
         build = Path(build); info = nxpack.read_marker(build)
         if info.get('state') not in ('unpacked', 'ready'): return FAILED, 'the game is not unpacked whole'
         extract = build / 'extract' / f'v{info["version"]}'
@@ -80,6 +80,8 @@ def prepare(text, address):
         say(S_PACK, '', 0, 1)
         nxpack.write_marker(build, dict(info, state='unpacked'))   # an app made before gives its files to the new one: until that is whole there is none
         app = nxpack.pack(build, info, code, mods, g.dir, launcher, want)
+        try: for_machlator(app, version)
+        except Exception: traceback.print_exc()   # the game starts without them; the window tries again
         nxpack.write_marker(build, dict(info, state='ready', app=app.name))
         shutil.rmtree(code, ignore_errors=True)
         return DONE, str(app) + ('' if info.get('odd', '0') == '0' else '\nodd') + ('' if row else '\nuntried')
@@ -94,11 +96,19 @@ def prepare(text, address):
         return FAILED, f'{type(e).__name__}: {e}'
 
 
+def for_machlator(app, version):
+    """What Machlator's library shows of a game: its icon and its list of settings"""
+    import nxpack, nxsettings
+    nxpack.give_icon(app)
+    nxsettings.write_lists(app, version)
+
+
 def settings(text, address):
-    """text: lines of the game's app and the language of the texts → (code, nxsettings.rows' lines)"""
+    """text: lines of the game's app and the language of the texts → (code, nxsettings.rows' lines). With a third line, NxNative's version: for_machlator, and no lines"""
     try:
         import nxsettings
-        app, language = text.split('\n')[:2]
+        app, language, *version = text.split('\n')
+        if version: for_machlator(app, version[0]); return DONE, ''
         return DONE, nxsettings.rows(app, language)
     except ValueError as e: return FAILED, str(e)
     except BaseException as e:

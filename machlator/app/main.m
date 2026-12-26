@@ -17,7 +17,9 @@
 // Prepare: an unpacked game's code is rewritten here (machlator/translate, Python and nxnative's own rewriter in this process) and its files become an app beside it, which this window starts as
 // any other. Its shaders are translated while it runs, each when the game first asks for it, by the same library in the engine's process.
 // Settings: what nxnative lets a player choose for a game (dm/games/settings.tsv), as far as it does something here (machlator/translate/nxsettings.py). Only what differs from the game's
-// default is kept, in this app's own defaults, and written into the game's dm/env.txt, which the engine reads at its start: a game prepared again has a new env.txt.
+// default is kept, in the game's dm/env.txt, which the engine reads at its start. That file is the only place: Machlator's own page of the game reads and writes the same lines.
+// Machlator shows the games made here as games of its own. What it cannot know by itself, the icon and the list of settings, lies in each game (nxmain.py for_machlator), written when a
+// game is prepared and again when this app has another version.
 #import <Cocoa/Cocoa.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -131,11 +133,35 @@ static BOOL write_env(NSString *game, NSString *library, NSString *choices) {
     return YES;
 }
 
-// What the player set for a game: VAR=value lines, nil when everything is as the game has it
-static NSString *choices_key(NxGame *g) { return [@"Settings." stringByAppendingString:g.titleID]; }
-static NSString *choices_of(NxGame *g) { return [NSUserDefaults.standardUserDefaults stringForKey:choices_key(g)]; }
-static BOOL give_choices(NxGame *g) {
-    return write_env(g.path, g.onDevice ? join(NSBundle.mainBundle.bundlePath, @"Contents/Frameworks/libnxtranslate.dylib") : nil, choices_of(g));
+// What the player set for a game, out of its env.txt: VAR=value lines, nil when everything is as the game has it
+static NSString *choices_of(NxGame *g) {
+    NSString *text = [NSString stringWithContentsOfFile:join(g.path, @"Contents/Resources/dm/env.txt") encoding:NSUTF8StringEncoding error:NULL];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    BOOL ours = NO;
+    for (NSString *line in [text ?: @"" componentsSeparatedByString:@"\n"]) {
+        if ([line isEqualToString:@"# NxNative settings"]) ours = YES;
+        else if ([line isEqualToString:@"# NxNative settings end"]) ours = NO;
+        else if (ours && line.length) [lines addObject:line];
+    }
+    return lines.count ? [lines componentsJoinedByString:@"\n"] : nil;
+}
+static BOOL give_choices(NxGame *g, NSString *choices) {
+    return write_env(g.path, g.onDevice ? join(NSBundle.mainBundle.bundlePath, @"Contents/Frameworks/libnxtranslate.dylib") : nil, choices);
+}
+// Up to 0.1.24 the choices were kept in this app's defaults as well, and written over the game's at every start: once into the game, then no more
+static void move_choices(NxGame *g) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *key = [@"Settings." stringByAppendingString:g.titleID], *kept = [d stringForKey:key];
+    if (!kept || (kept.length && !choices_of(g) && !give_choices(g, kept))) return;
+    [d removeObjectForKey:key];
+    [d synchronize];
+}
+
+static NSString *app_version(void) { return NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?"; }
+// Whether the game holds what Machlator's library shows of it, from this version of the app (nxsettings.py write_lists)
+static BOOL described(NxGame *g) {
+    NSString *text = [NSString stringWithContentsOfFile:join(g.path, @"Contents/Resources/dm/nxnative-settings.ru.tsv") encoding:NSUTF8StringEncoding error:NULL];
+    return [text hasPrefix:[NSString stringWithFormat:@"# %@\n", app_version()]];
 }
 
 // Puts the engine the game is to run with in its place; nil, or why that did not work
@@ -383,6 +409,7 @@ static NSString *failure_text(int code, NSString *text) {
 @property(strong) NSDate *since;
 @property(strong) NSProgressIndicator *bar;
 @property(strong) NSTimer *timer;
+@property(strong) NSMutableSet<NSString *> *describing;       // the games this start has written the list of settings for, or tried to
 @property(strong) NxGame *setGame;                             // whose settings are shown
 @property(copy) NSArray<NSArray<NSString *> *> *settings;      // its rows, split at tabs: the fields are those of nxsettings.py
 @property(strong) NSMutableDictionary<NSString *, NSString *> *choices;   // what differs from the defaults
@@ -425,6 +452,8 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     (void)sender;
     if (self.busy) return;
     self.games = all_games();
+    for (NxGame *g in self.games) if (!g.problem) move_choices(g);
+    if ([self describeNext]) return;
     NSMutableArray<NSString *> *unpacked = [NSMutableArray array];
     NSMutableArray<NSArray<NSString *> *> *prepare = [NSMutableArray array];   // the first lines of unpacked
     for (NSString *n in entries(games_dir())) {
@@ -486,6 +515,30 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     NSLog(@"NxNative: %lu games found near %@", (unsigned long)self.games.count, NSBundle.mainBundle.bundlePath);
     for (NSString *s in unpacked) NSLog(@"NxNative:   %@", s);
     for (NxGame *g in self.games) NSLog(@"NxNative:   %@ %@ %@%@", g.titleID, g.version, g.path, g.problem ? [@" - " stringByAppendingString:g.problem] : @"");
+}
+
+// Writes what Machlator's library shows of a game into the next one that has nothing from this version; NO when there is none. The list of games comes after the last one
+- (BOOL)describeNext {
+    if (!self.describing) self.describing = [NSMutableSet set];
+    for (NxGame *g in self.games) {
+        if (g.problem || !g.onDevice || [self.describing containsObject:g.path] || described(g)) continue;
+        [self.describing addObject:g.path];
+        NSString *why = nil;
+        NxJob *job = [NxJob new];
+        job.call = unpack_call("nxt_settings", &why);
+        job.args = [@[g.path, @"en", app_version()] componentsJoinedByString:@"\n"];
+        __weak AppDelegate *me = self;
+        job.done = ^(NxJob *j) {
+            if (j.result) NSLog(@"NxNative: %@: no list of settings for Machlator: %@", g.titleID, j.text);
+            me.busy = NO;
+            [me reload:nil];
+        };
+        if (!job.call || !start_job(job)) { NSLog(@"NxNative: %@: no list of settings for Machlator: %@", g.titleID, why ?: @"no thread"); continue; }
+        self.busy = YES;
+        [self page:@[[NSString stringWithFormat:tr(@"Reading the settings of %@…", @"Читаю настройки: %@…"), g.name]] unpack:nil bar:NO buttons:@[]];
+        return YES;
+    }
+    return NO;
 }
 
 // A page of plain rows: lines of text, then a row of buttons (title, selector name)
@@ -856,7 +909,7 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     NSString *why = nil;
     NxJob *job = [NxJob new];
     job.call = unpack_call("nxt_prepare", &why);
-    job.args = [@[folder, join(NSBundle.mainBundle.bundlePath, @"Contents/Resources/engine/nxnative-game"), g_russian ? @"ru" : @"en-US"] componentsJoinedByString:@"\n"];
+    job.args = [@[folder, join(NSBundle.mainBundle.bundlePath, @"Contents/Resources/engine/nxnative-game"), g_russian ? @"ru" : @"en-US", app_version()] componentsJoinedByString:@"\n"];
     self.since = [NSDate date];
     __weak AppDelegate *me = self;
     job.done = ^(NxJob *j) { [me prepared:j name:name]; };
@@ -1030,13 +1083,12 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     [self showSettings:[self keepSettings]];
 }
 
-// Into this app's defaults and the game's env.txt; nil, or what went wrong
+// Into the game's env.txt; nil, or what went wrong
 - (NSString *)keepSettings {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     for (NSArray<NSString *> *f in self.settings) if (self.choices[f[S_VAR]]) [lines addObject:[NSString stringWithFormat:@"%@=%@", f[S_VAR], self.choices[f[S_VAR]]]];
-    [self choose:[lines componentsJoinedByString:@"\n"] for:choices_key(self.setGame)];
     NSLog(@"NxNative: settings of %@: %@", self.setGame.titleID, lines.count ? [lines componentsJoinedByString:@" "] : @"the game's own");
-    return give_choices(self.setGame) ? nil : tr(@"The game's folder cannot be written to: the choice will not count.", @"В папку игры не удаётся записать: выбор не подействует.");
+    return give_choices(self.setGame, [lines componentsJoinedByString:@"\n"]) ? nil : tr(@"The game's folder cannot be written to: the choice will not count.", @"В папку игры не удаётся записать: выбор не подействует.");
 }
 
 - (void)sharedChanged:(NSButton *)b {
@@ -1056,7 +1108,7 @@ static NSString *after_eq(NSString *s) { NSRange r = [s rangeOfString:@"="]; ret
     self.starting = YES;
     NxGame *g = self.games[(NSUInteger)i];
     NSString *why = set_engine(g, self.shared && self.shared.state == NSControlStateValueOn);
-    if (!why && !give_choices(g)) why = tr(@"its folder cannot be written to", @"в её папку не удаётся записать");
+    if (!why && !give_choices(g, choices_of(g))) why = tr(@"its folder cannot be written to", @"в её папку не удаётся записать");
     if (why) { [self notStarted:g because:why]; return; }
     self.status.stringValue = [NSString stringWithFormat:tr(@"Starting %@", @"Запускается %@"), g.name];
     NSLog(@"NxNative: starting %@", g.path);

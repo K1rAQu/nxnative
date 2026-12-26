@@ -56,7 +56,35 @@ def main():
         assert nxsettings.rows(packed, 'ru').split('\t') == ['DM_NEW_ONE', 'choice', 'Игра', '1', '', '', 'Something new', '', '0.5=50%', '0.75=75%', '1=100% - обычно']
         code, text = nxmain.settings(f'{packed}\nen', 0); assert code == 0 and text.startswith('DM_NEW_ONE')
         code, text = nxmain.settings('/nowhere\nen', 0); assert code == 1 and text, (code, text)
+
+        # What Machlator's library shows: the same rows in both languages without the player's own lines, and the icon
+        a = app(t, title, both, 'DM_OPMODE=0\n'); dm = a / 'Contents/Resources/dm'
+        for v, name in (('v1', 'old'), ('v2', 'new')):
+            (Path(t) / 'extract' / v).mkdir(parents=True); (Path(t) / 'extract' / v / 'icon.jpg').write_text(name)
+        os.utime(Path(t) / 'extract/v1/icon.jpg', (1, 1))
+        assert nxmain.settings(f'{a}\nen\n0.1.25', 0) == (0, '')
+        for lang in ('ru', 'en'):
+            first, *rest = (dm / nxsettings.LISTS[lang]).read_text(encoding='utf-8').rstrip('\n').split('\n')
+            assert first == '# 0.1.25' and check('\n'.join(rest), lang == 'ru')['DM_OPMODE'][FIXED] == '', first
+        assert (a / 'Contents/Resources/icon.jpg').read_text() == 'new' and not list(dm.glob('*.part'))
+        packing(Path(t) / 'pack')
     print('settings: ok')
+
+
+def packing(t):
+    """An app made twice: its icon is in it, and what the player set for the first one is in the second (nxpack.py)"""
+    import nxpack, plistlib
+    build = t / '0100000000010000_build'; info = {'title': '0100000000010000', 'version': '0', 'name': 'A game'}
+    extract = build / 'extract/v0'; code = t / 'code'; extract.mkdir(parents=True); code.mkdir()
+    (extract / 'RomFS.img').write_text('files'); (extract / 'icon.jpg').write_text('icon'); (code / 'main.fixups.tsv').write_text(''); (t / 'launcher').write_text('x')
+    make = lambda: nxpack.pack(build, info, code, ['main'], t, t / 'launcher', 'ru')
+    a = make(); env = a / 'Contents/Resources/dm/env.txt'
+    assert not env.exists() and (a / 'Contents/Resources/icon.jpg').read_text() == 'icon'
+    assert plistlib.loads((a / 'Contents/Info.plist').read_bytes())['CFBundleIconFile'] == 'icon.jpg'
+    env.write_text('DM_OWN=1\n')
+    assert make() == a and env.read_text() == 'DM_OWN=1\n' and nxpack.find(build, info)[0].read_text() == 'files'
+    (extract / 'icon.jpg').unlink()
+    assert 'CFBundleIconFile' not in plistlib.loads((make() / 'Contents/Info.plist').read_bytes()) and not nxpack.give_icon(a)
 
 
 if __name__ == '__main__': main()

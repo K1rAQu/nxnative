@@ -29,8 +29,12 @@ It has no SwiftUI and starts no other programs beside itself, because Machlator 
 Files to add are looked for in `Download`, in the folder `NxNative Games` beside the app's own folder, and in the folders `NxNative` and `switch` of the phone's storage; `prod.keys` lies in any of them.
 They are only read; NUP files need no `prod.keys`. The result goes into `NxNative Games`, which stays when the app is deleted, with `unpack-log.txt` (file names and key names, never a key's value).
 
-Settings beside Play shows what nxnative lets a player choose for that game: frame rate, console mode, render scale, language, rumble and so on. Only what differs from the game's default is kept, by title ID in the app's
-own defaults, and written into the game's `Contents/Resources/dm/env.txt` between the lines `# NxNative settings` and `# NxNative settings end`. A variable that another line of that file sets is shown and cannot be changed.
+Settings beside Play shows what nxnative lets a player choose for that game: frame rate, console mode, render scale, language, rumble and so on. Only what differs from the game's default is kept, in the
+game's `Contents/Resources/dm/env.txt` between the lines `# NxNative settings` and `# NxNative settings end`. A variable that another line of that file sets is shown and cannot be changed.
+
+Machlator shows the games made here as games of its own, with the same settings on its page of the game. For that each game holds its icon (`Contents/Resources/icon.jpg`) and the rows of its settings in two languages
+(`dm/nxnative-settings.en.tsv`, `.ru.tsv`: the version of NxNative in the first line, then the rows as `nxsettings.py` describes them), written when the game is prepared and when NxNative of another version is opened.
+Machlator reads and writes the same lines of `env.txt`, and puts this app's engine into the game before it starts it, as Play here does.
 
 A packed game keeps its own engine. The box in the window runs a game with the app's shared one instead: the game's own stays beside it as `dmhost.own` and comes back when the box is off.
 An engine loads only shaders of its own translation chain (`dm/gfx/nvn/dmsh_chain.h`), so the branch stays on a commit whose chain is that of the games in use.

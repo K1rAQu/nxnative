@@ -2,6 +2,7 @@
 
 A game packed on a Mac brings its list (dm/launcher.json); for one made on the device dm/games/settings.py makes it from the app's own modules. The window shows the rows, keeps what the
 player picked and writes it into the game's dm/env.txt, between the two lines below: the engine reads it at its start.
+Machlator's own page of the game shows the same rows and writes the same lines: write_lists() leaves them beside env.txt, since Machlator runs no Python of its own.
 
 What rows() gives, a line per setting, its fields separated by tabs:
   variable, kind (toggle or choice), section, default, needs (<VAR>=<value>: shown only while that row has the value), fixed (the value the player's own line in env.txt gives, else empty), label, note,
@@ -116,9 +117,9 @@ def steps(s):
     return out
 
 
-def rows(app, language):
-    """language: ru or anything else for English → the lines described above"""
-    russian, fixed, out = language == 'ru', own_lines(Path(app) / 'Contents/Resources/dm/env.txt'), []
+def rows(app, language, own=True):
+    """language: ru or anything else for English; own: with the values of the player's own lines → the lines described above"""
+    russian, fixed, out = language == 'ru', own_lines(Path(app) / 'Contents/Resources/dm/env.txt') if own else {}, []
     for s in listed(app):
         var = s['env']
         if var in HIDDEN: continue
@@ -141,3 +142,16 @@ def rows(app, language):
         line = [var, 'toggle' if toggle else 'choice', section, default, s.get('needs', ''), value, label, note, *(f'{v}={n}' for v, n in options)]
         out.append('\t'.join(' '.join(str(f).split()) for f in line))
     return '\n'.join(out)
+
+
+LISTS = {'en': 'nxnative-settings.en.tsv', 'ru': 'nxnative-settings.ru.tsv'}
+
+
+def write_lists(app, version):
+    """The rows in both languages for Machlator's page of the game, in dm; the first line: '# ' and the version of NxNative they are from. The player's own lines are left out: Machlator
+    reads env.txt itself, which may change after this"""
+    dm = Path(app) / 'Contents/Resources/dm'
+    for language, name in LISTS.items():
+        part = dm / (name + '.part')
+        part.write_text(f'# {version}\n{rows(app, language, own=False)}\n', encoding='utf-8', newline='\n')
+        os.replace(part, dm / name)

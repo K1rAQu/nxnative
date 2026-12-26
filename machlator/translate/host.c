@@ -197,7 +197,8 @@ EXPORT int nxt_prepare(const char *args, char *out, int size, void *progress) {
     return hand_over(&c);
 }
 
-// The same signature. args: the game's app and the language of the texts (ru or en), a line each; out: a line for each setting (nxsettings.py)
+// The same signature. args: the game's app and the language of the texts (ru or en), a line each; out: a line for each setting (nxsettings.py).
+// With a third line, the version of the app: writes what Machlator's library shows of the game into it, out stays empty
 EXPORT int nxt_settings(const char *args, char *out, int size, void *progress) {
     call_t c = {.kind = 3, .s = {args}, .progress = progress, .out = out, .size = size};
     return hand_over(&c);
