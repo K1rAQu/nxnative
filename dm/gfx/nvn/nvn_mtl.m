@@ -30,6 +30,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_aniso.h"
 #include "nvn_bits_image.h"
 #include "nvn_row_reads.h"
+#include "nvn_row_once.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_queue.h"
@@ -51,6 +52,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_gpu_keep.h"
 #include "nvn_present_history.h"
 #include "nvn_timestamp.h"
+#include "nvn_drs_hold.h"
 #include "nvn_pso_ds.h"
 #include "msl_image.h"
 #include "../../host/programs_tsv.h"
@@ -5245,7 +5247,14 @@ void mtl_counter_stats(uint64_t rep[32], uint64_t rst[32]) { memcpy(rep, g_cnt_r
 // Counter timestamps (NVN's raw unit: 614.4 MHz, ns on NVN2, nvn_timestamp.h) are taken from the guest clock (hle_os.c guest_ns, the same epoch as svc GetSystemTick / cntpct, whose ticks are 19.2 MHz, 31.25 MHz on the Switch 2: guest_ticks).
 // They used to come from CLOCK_MONOTONIC, which keeps running while the Mac sleeps while the guest clock (mach_absolute_time) does not, so the two differed by the sleep time; once timestamps were converted to ns, Mario halved its frame rate. Graphics unit tests have a weak definition on the same clock (below)
 uint64_t guest_ns(void);
-static uint64_t gpu_ticks(void) { return nvn_timestamp_from_ns(guest_ns()); }
+// A GPU time as the game reads it: DM_NVN_DRS_HOLD keeps a dynamic resolution at one size (nvn_drs_hold.h). Its clock starts at the first time asked for
+uint64_t nvn_drs_ns(uint64_t ns) {
+    static int mode; static uint64_t base; static dispatch_once_t once;
+    dispatch_once(&once, ^{ int m = drs_mode(getenv("DM_NVN_DRS_HOLD")); mode = m >= 0 ? m : drs_mode(DM_GAME_DRS_HOLD); base = ns;
+        if (mode != DRS_GAME) MLOG("dynamic resolution held at the game's %s size: the GPU times it reads are %s (DM_NVN_DRS_HOLD=game leaves them)", mode == DRS_LOW ? "smallest" : "largest", mode == DRS_LOW ? "4 times as long" : "an eighth"); });
+    return drs_ns(mode, base, ns);
+}
+static uint64_t gpu_ticks(void) { return nvn_timestamp_from_ns(nvn_drs_ns(guest_ns())); }
 // Counter timestamps by segment, for every game (DM_NVN_GPU_TS=submission / segment_gaps for A/B runs). On hardware a timestamp report is written when the GPU reaches it, so two reports of one submission bracket the GPU work between them.
 // The host writes all reports of a submission in its completion handler; with one time for all of them a game that measures its GPU time that way reads 0 (Breath of the Wild: frame-interval controller and dynamic resolution;
 // Mario Kart World and Donkey Kong Bananza kept their full render size however long the GPU took, Splatoon Raiders too: GitHub PR #1229, issue #1064).
@@ -5318,7 +5327,7 @@ static uint64_t rep_ticks(const post_op *o, seg_clk *sc, uint32_t last, uint64_t
     if (!ns && sc && o->seg < last && o->seg < SEG_CLK_N) ns = atomic_load(&sc->t[o->seg][!top]);
     if (!ns) ns = top ? c0 : c1;
     if (ns) ns -= place_back(sc, ns, c0, off);
-    return ns ? nvn_timestamp_from_ns(ns) : gpu_ticks();
+    return ns ? nvn_timestamp_from_ns(nvn_drs_ns(ns)) : gpu_ticks();
 }
 
 // ---------- Boot instrumentation (DM_BOOTPROF=1): metallib loading, pipeline creation (both happen synchronously during replay on the submit thread), texture upload, first-frame present ----------
@@ -12749,6 +12758,13 @@ static id<MTLLibrary> lib_from_file_(NSString *path, int lean, NSError **err) { 
                     if (rows) {
                         free(text); text = rows;
                         static _Atomic int told; if (atomic_fetch_add(&told, 1) < 4) MLOG("shader %s: %d numbers of constant buffers are read by their row (DM_NVN_ROW_READS=0 leaves them single)", path.lastPathComponent.UTF8String, reads);
+                    }
+                }
+                if (text && sw_mode("DM_NVN_ROW_ONCE", 1)) {
+                    int once = 0; char *rows = row_once_source(text, &textLen, &once);
+                    if (rows) {
+                        free(text); text = rows;
+                        static _Atomic int told; if (atomic_fetch_add(&told, 1) < 4) MLOG("shader %s: %d rows of constant buffers are read once instead of at every use (DM_NVN_ROW_ONCE=0 leaves them)", path.lastPathComponent.UTF8String, once);
                     }
                 }
                 NSString *source = text ? [[NSString alloc] initWithBytes:text length:textLen encoding:NSUTF8StringEncoding] : nil;
@@ -27689,15 +27705,32 @@ static void kd_floats(const char *what, int reg, uint64_t addr, uint64_t size, u
         fprintf(stderr, "[kd]     +%#06llx%s\n", (unsigned long long)(i * 4), line);
     }
 }
+static _Atomic int g_kd_dlss;   // changes of the DLSS input's size so far (dlss_eval)
+// DM_NVN_DLSS_READERS=<key>[,<key>...] (default: the profile's dlss_readers): the shaders that show a DLSS picture. After each change of the input's size (the first 10) the constants
+// of one draw of each are logged, which say how much of the picture the game reads at that size
+static int kd_dlss(NvProg *pr) {
+    static char keys[160]; static int n = -1, seen[8], left[8];
+    if (n < 0) { const char *e = getenv("DM_NVN_DLSS_READERS"); strlcpy(keys, e ? e : DM_GAME_DLSS_READERS, sizeof keys); n = 0;
+        for (const char *k = keys; *k && n < 8; k += strcspn(k, ","), k += *k == ',') left[n++] = 10; }
+    int now = n ? atomic_load(&g_kd_dlss) : 0, i = 0; if (!now) return 0;
+    for (const char *k = keys; *k && i < n; k += strcspn(k, ","), k += *k == ',', i++) {
+        size_t l = strcspn(k, ","); if (!l || !left[i] || seen[i] == now) continue;
+        if ((pr->sh[0] && !strncmp(pr->sh[0]->key, k, l)) || (pr->sh[1] && !strncmp(pr->sh[1]->key, k, l))) { seen[i] = now; left[i]--; return 1; }
+    }
+    return 0;
+}
 static int kd_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     static char key[24]; static int left = -1, every; static uint64_t last = ~0ull;
     if (left < 0) { left = 0; const char *e = getenv("DM_NVN_KEYDUMP");
         if (e && *e) { size_t n = strcspn(e, ":"); if (n > 23) n = 23; memcpy(key, e, n); key[n] = 0; const char *c = strchr(e, ':'); left = c ? atoi(c + 1) : 6; every = c && strchr(c + 1, ':') ? atoi(strchr(c + 1, ':') + 1) : 0;
             MLOG("DM_NVN_KEYDUMP: fragment shader %s, %d draws logged in detail%s ([kd] / [pass] lines)", key, left, every ? ", at most once every that many frames" : ""); } }
-    if (left <= 0 || !pr->sh[1] || strncmp(pr->sh[1]->key, key, strlen(key))) return 0;
+    if (!pr->sh[1]) return 0;
+    if (!kd_dlss(pr)) {
+    if (left <= 0 || strncmp(pr->sh[1]->key, key, strlen(key))) return 0;
     uint64_t fr = atomic_load(&g_cur_frame);
     if (every > 0 && last != ~0ull && fr < last + (uint64_t)every) return 0;   // at most once every `every` frames: samples spread over the session, no need to guess the frame of the scene
     last = fr; left--;
+    }
     int count = dw ? dw->count : di->count, inst = dw ? dw->instances : di->instances, first = dw ? dw->first : 0, binst = dw ? dw->base_instance : di->base_instance;
     fprintf(stderr, "[kd] F%llu pass %llu vs=%s fs=%s prim %d vertices %d instances %d first %d base_vertex %d base_instance %d target %s\n", (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass,
             pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1]->key, dw ? dw->prim : di->prim, count, inst, first, di ? di->base_vertex : 0, binst, R.rt.n && R.rt.color[0] ? "yes" : "no");
@@ -34337,6 +34370,12 @@ static void dlss_eval(const p_dlss *c) {
         NSUInteger ow, oh; dlss_output_size(c, out, &ow, &oh); dlss_shown_region(c->flags, (uint32_t)iw, (uint32_t)ih, (uint32_t)ow, (uint32_t)oh, &rw, &rh);
         static int once; if ((rw < ow || rh < oh) && !once++) MLOG("DLSS: with an input of %lux%lu the game reads %ux%u of the %lux%lu output; the picture is drawn into that part (DM_NVN_DLSS_SHOWN=0: into all of it)",
                                                                    (unsigned long)iw, (unsigned long)ih, rw, rh, (unsigned long)ow, (unsigned long)oh);
+    }
+    {   // each change of the input's size (the first 200): with a dynamic resolution the picture's jumps can be laid beside them
+        static NSUInteger lw, lh; static int n;
+        if ((iw != lw || ih != lh) && n < 200) { n++; MLOG("DLSS input %lux%lu -> %lux%lu at frame %llu, picture drawn into %ux%u, %llu counter reports so far", (unsigned long)lw, (unsigned long)lh, (unsigned long)iw, (unsigned long)ih,
+                                                          (unsigned long long)atomic_load(&g_cur_frame), rw, rh, (unsigned long long)(g_cnt_report[0x10] + g_cnt_report[NVN_COUNTER_TYPE_TIMESTAMP & 31])); g_kd_dlss++; }
+        lw = iw; lh = ih;
     }
     const int shown = e && (rw < e->sc.outputWidth || rh < e->sc.outputHeight);
     id<MTLRenderPipelineState> shown_ps = shown ? dlss_draw_pso(out.pixelFormat, 1) : nil;

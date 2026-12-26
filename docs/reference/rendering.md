@@ -2303,6 +2303,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `dm/gfx/tests/t_dlss_region.c` (the rule, on any system); `make -C dm/gfx/tests GAME=0400F5802371E000 check_t_dlss_mfx` (modes 3 and 4 of the sub-output block).
 - **Found on:** ELDEN RING Tarnished Edition (`0400F5802371E000`, 1.0.1), handheld mode, Adreno 840 through Machlator.
 
+### Picture jumps while a dynamic resolution steps
+
+- **Symptom:** in *ELDEN RING Tarnished Edition* on a phone, with the part of the DLSS output above in place, the 3D picture still shrinks now and then and is right again a few frames later.
+- **State:** the rule above is measured at `512x288` and `1024x576` alone. What the last pass reads at the sizes between, and in the frames right after a step, is not known. `DLSS input … -> …` lines name each step; after the first ten the constants of the shaders in the profile's `dlss_readers` are logged (`[kd]` lines), which say it.
+- **Way round:** profile key `drs_hold` (`DM_NVN_DRS_HOLD=game/low/full`, the player's **3D picture size**): the game reads GPU times 4 times as long, or an eighth, and stays at its smallest or largest size, both measured (`nvn_drs_hold.h`). Time saved elsewhere then goes into more frames, not into a larger picture. It rests on the game timing its GPU work with NVN counter reports; a game that times it another way keeps stepping, and the `DLSS input` lines show that.
+- **Check:** `dm/gfx/tests/t_drs_hold.c` (on any system). Not run on a phone yet.
+
 ### The DLSS network resized
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnDlssNetworkResize (x0=… x1=0x300 x2=0x1b0)` at the title.

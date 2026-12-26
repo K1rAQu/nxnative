@@ -77,6 +77,10 @@ jobs:
         run: cc -std=gnu11 -Wall -Wextra -Werror machlator/translate/test_bits_images.c -o "$RUNNER_TEMP/t_bits_images" && "$RUNNER_TEMP/t_bits_images"
       - name: Try the rule for reads of constant buffers
         run: cc -std=gnu11 -Wall -Wextra -Werror machlator/translate/test_row_reads.c -o "$RUNNER_TEMP/t_row_reads" && "$RUNNER_TEMP/t_row_reads"
+      - name: Try the rule for rows that are used more than once
+        run: cc -std=gnu11 -Wall -Wextra -Werror machlator/translate/test_row_once.c -o "$RUNNER_TEMP/t_row_once" && "$RUNNER_TEMP/t_row_once"
+      - name: Try the clock that keeps a dynamic resolution at one size
+        run: cc -std=gnu11 -Wall -Wextra -Werror dm/gfx/tests/t_drs_hold.c -o "$RUNNER_TEMP/t_drs_hold" && "$RUNNER_TEMP/t_drs_hold"
       - name: Try the rule for the part of a DLSS output a game reads
         run: cc -std=gnu11 -Wall -Wextra -Werror dm/gfx/tests/t_dlss_region.c -o "$RUNNER_TEMP/t_dlss_region" && "$RUNNER_TEMP/t_dlss_region"
       # The packages and keys of this test are made up by the test itself

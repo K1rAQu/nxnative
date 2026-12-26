@@ -61,6 +61,7 @@ DM_UE_TRANSLUCENCY	choice	game=As in the game,low=Low,off=Off	game	ue:r.Transluc
 DM_UE_AO	choice	game=As in the game,off=Off	game	ue:r.AmbientOcclusionLevels	Performance	Ambient occlusion	Off: no soft shading in corners.
 DM_UE_REFLECTIONS	choice	game=As in the game,off=Off	game	ue:r.SSR.Quality	Performance	Screen space reflections	Off: water and floors reflect less.
 DM_UE_EFFECTS	choice	game=As in the game,off=Off	game	ue:r.MotionBlurQuality|r.DepthOfFieldQuality|r.LensFlareQuality|r.SceneColorFringeQuality|r.LightShaftQuality	Performance	Lens effects	Off: no motion blur, depth of field, lens flares, colour fringes or light shafts, as far as the game has them.
+DM_NVN_DRS_HOLD	choice	low=Low and steady,game=Changes with the load,full=Full and steady	DM_GAME_DRS_HOLD	gfxapi:nvn&DM_GAME_DRS_HOLD!=none	Performance	3D picture size	Low and steady: the most frames, no jumps, a softer picture. Full and steady: the sharpest, much more work for the graphics chip.	level=basic
 DM_PRESENT_SNAP	toggle	-	DM_GAME_PRESENT_SNAP	gfxapi:nvn	Performance	Frame buffering	Up to one frame more display latency.
 DM_PSO_MTL4	toggle	-	1	gfxapi:nvn	Performance	Metal 4 pipelines	Keeps a pipeline archive; uses more memory.
 DM_PSO_PREBUILD	toggle	-	1	gfxapi:nvn	Performance	Pipeline prebuild	The first start waits a few minutes for it, once.	needs=DM_PSO_MTL4=1

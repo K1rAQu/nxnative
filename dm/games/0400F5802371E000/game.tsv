@@ -37,5 +37,9 @@ shader_note	ELDEN RING Tarnished Edition shaders
 depth_mode	zero
 # once the input is under 768x432, its last pass reads twice the input's size of the DLSS output, not the 1536x864 of the network
 dlss_shown	input
+# its dynamic resolution steps between 512x288 and 1024x576 all the time on a phone, and the picture jumped at the steps: one size, the smallest
+drs_hold	low
+# DLSSStretch, DLSSSharpenFilter and ToneMapDynamicResolutionVS (gxposteffect)
+dlss_readers	0172e365b934ea24 510d5cd3966fb737 b8865aa6a971d3bc
 # CSFlipper hardcodes a 40 fps spin-wait cap (30 fps handheld) while stepping by real elapsed time (Game.IsVFRMode = 1)
 fps_target	60

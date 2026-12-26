@@ -236,6 +236,10 @@ def header_one(g):
     if g.get('tex_dirty_upload', ''): print(f'{g.id}: tex_dirty_upload is ignored: host dirty-page texture upload is on for every game (DM_NVN_DIRTY_UPLOAD=0 turns it off)', file=sys.stderr)
     dsr = g.get('dlss_shown', 'network')   # how much of a DLSS output the game reads: the network's whole output, or its input's size times the method's factor (nvn_dlss_region.h; DM_NVN_DLSS_SHOWN overrides): network / input
     if dsr not in ('network', 'input'): sys.exit(f'{g.id}: dlss_shown must be network or input: {dsr}')
+    drs = g.get('drs_hold', 'none')   # one size for the game's dynamic resolution (nvn_drs_hold.h; DM_NVN_DRS_HOLD and the player's setting override it): none = not offered, game = as the game has it, low = its smallest, full = its largest
+    if drs not in ('none', 'game', 'low', 'full'): sys.exit(f'{g.id}: drs_hold must be none, game, low or full: {drs}')
+    drd = g.words('dlss_readers', '')   # the shaders that show the DLSS picture, by their 16-digit keys: their constants are logged at a change of the input's size (nvn_mtl.m kd_dlss)
+    if len(drd) > 8 or not all(re.fullmatch(r'[0-9a-f]{16}', k) for k in drd): sys.exit(f'{g.id}: dlss_readers takes up to 8 shader keys of 16 hex digits: {" ".join(drd)}')
     iw = g.get('invalidate_wait', 'off')   # InvalidateMappedRange waits for overlapping queued GPU writes (nvn_queue.inc; DM_NVN_INVALIDATE_WAIT overrides): on / off
     if iw not in ('on', 'off'): sys.exit(f'{g.id}: invalidate_wait must be on or off: {iw}')
     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
@@ -310,6 +314,7 @@ def header_one(g):
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
          f'#define DM_GAME_INVALIDATE_WAIT {int(iw == "on")}',
          f'#define DM_GAME_DLSS_SHOWN_INPUT {int(dsr == "input")}',
+         f'#define DM_GAME_DRS_HOLD {q(drs)}', f'#define DM_GAME_DLSS_READERS {q(",".join(drd))}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
          '']
